@@ -54,11 +54,10 @@ async function discogsGet(path: string, deadline: number = Infinity): Promise<Re
 
   if (res.status === 429) {
     const retryAfter = parseInt(res.headers.get('Retry-After') || '60', 10);
-    // Out of time: return the 429 so the caller yields rather than retrying
-    if (Date.now() + retryAfter * 1000 < deadline) {
-      await sleep(retryAfter * 1000, deadline);
-      return discogsGet(path, deadline); // retry
-    }
+    await sleep(retryAfter * 1000, deadline);
+    // If the wait ran into the deadline, return the 429: the caller's shouldYield()
+    // is now true, so it stops rather than counting a partly fetched list.
+    if (Date.now() < deadline) return discogsGet(path, deadline); // retry
   }
 
   if (res.status >= 500) {
@@ -80,7 +79,10 @@ async function discogsGet(path: string, deadline: number = Infinity): Promise<Re
     }
   }
 
-  if (!res.ok) {
+  if (res.status === 403) {
+    // A private collection or wantlist: expected for many collectors, so not an error.
+    console.log(`[Discogs] Private (403): ${path}`);
+  } else if (!res.ok) {
     // Callers treat failures as empty results, so surface them here.
     // Log the path only — the full URL contains the API key and secret.
     console.error(`[Discogs] ${res.status} ${res.statusText} for ${path}`);
@@ -93,26 +95,36 @@ interface PaginatedResponse {
   pagination: { page: number; pages: number; per_page: number; items: number };
 }
 
+const PER_PAGE = 100;
+
+interface PagedResult<T> {
+  items: T[];
+  /** complete: every page fetched · cap: hit maxPages · yield: time limit · error: a request failed */
+  stopReason: 'complete' | 'cap' | 'yield' | 'error';
+  /** The page the fetch stopped on */
+  page: number;
+  totalItems?: number;
+}
+
 async function fetchAllPages<T>(
   basePath: string,
   extractItems: (data: Record<string, unknown>) => T[],
   shouldYield?: () => boolean,
   maxPages?: number,
   deadline: number = Infinity,
-): Promise<{ items: T[]; complete: boolean; lastPage: number; totalItems?: number }> {
+): Promise<PagedResult<T>> {
   const allItems: T[] = [];
   let page = 1;
-  const perPage = 100;
   let totalItems: number | undefined;
 
   while (true) {
-    if (shouldYield?.()) return { items: allItems, complete: false, lastPage: page, totalItems };
-    if (maxPages && page > maxPages) return { items: allItems, complete: false, lastPage: page - 1, totalItems };
+    if (shouldYield?.()) return { items: allItems, stopReason: 'yield', page, totalItems };
+    if (maxPages && page > maxPages) return { items: allItems, stopReason: 'cap', page, totalItems };
 
     const separator = basePath.includes('?') ? '&' : '?';
-    const res = await discogsGet(`${basePath}${separator}page=${page}&per_page=${perPage}`, deadline);
+    const res = await discogsGet(`${basePath}${separator}page=${page}&per_page=${PER_PAGE}`, deadline);
 
-    if (!res.ok) break;
+    if (!res.ok) return { items: allItems, stopReason: 'error', page, totalItems };
 
     const data = await res.json() as PaginatedResponse & Record<string, unknown>;
     totalItems = data.pagination.items;
@@ -123,7 +135,20 @@ async function fetchAllPages<T>(
     page++;
   }
 
-  return { items: allItems, complete: true, lastPage: page, totalItems };
+  return { items: allItems, stopReason: 'complete', page, totalItems };
+}
+
+/**
+ * Log a user's collection or wantlist fetch that stopped before its last page.
+ * Stopping for the time limit isn't logged: that user is fetched again next chunk.
+ */
+function logEarlyStop(list: 'collection' | 'wantlist', username: string, result: PagedResult<unknown>, maxPages: number): void {
+  if (result.stopReason === 'cap') {
+    console.log(`[Cap] User ${username} ${list} capped at ${maxPages * PER_PAGE} (total: ${result.totalItems})`);
+  } else if (result.stopReason === 'error' && result.page > 1) {
+    // A failure on page 1 just means no data (usually a private list); a later one leaves a partial list
+    console.warn(`[Discogs] User ${username} ${list} incomplete: page ${result.page} failed, keeping ${result.items.length} items`);
+  }
 }
 
 export class DiscogsClient {
@@ -258,7 +283,7 @@ export class DiscogsClient {
     shouldYield?: () => boolean,
     maxPages: number = 50,
   ): Promise<number[]> {
-    const { items, complete, totalItems } = await fetchAllPages(
+    const result = await fetchAllPages(
       `/users/${encodeURIComponent(username)}/collection/folders/0/releases`,
       (data) => {
         const releases = (data.releases as { id: number; basic_information: { id: number } }[]) || [];
@@ -268,10 +293,8 @@ export class DiscogsClient {
       maxPages,
       this.deadline,
     );
-    if (!complete && totalItems) {
-      console.log(`[Cap] User ${username} collection capped at 5000 (total: ${totalItems})`);
-    }
-    return items;
+    logEarlyStop('collection', username, result, maxPages);
+    return result.items;
   }
 
   /**
@@ -282,7 +305,7 @@ export class DiscogsClient {
     shouldYield?: () => boolean,
     maxPages: number = 50,
   ): Promise<number[]> {
-    const { items, complete, totalItems } = await fetchAllPages(
+    const result = await fetchAllPages(
       `/users/${encodeURIComponent(username)}/wants`,
       (data) => {
         const wants = (data.wants as { id: number; basic_information: { id: number } }[]) || [];
@@ -292,10 +315,8 @@ export class DiscogsClient {
       maxPages,
       this.deadline,
     );
-    if (!complete && totalItems) {
-      console.log(`[Cap] User ${username} wantlist capped at 5000 (total: ${totalItems})`);
-    }
-    return items;
+    logEarlyStop('wantlist', username, result, maxPages);
+    return result.items;
   }
 
   /**

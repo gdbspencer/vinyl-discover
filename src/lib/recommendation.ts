@@ -232,7 +232,7 @@ export async function processJob(
   startTime: number,
 ): Promise<JobState> {
   function shouldYield(): boolean {
-    return Date.now() - startTime > TIME_LIMIT;
+    return Date.now() - startTime >= TIME_LIMIT;
   }
 
   // Stop Discogs rate-limit/retry waits at the same point, so they can't push us past maxDuration
