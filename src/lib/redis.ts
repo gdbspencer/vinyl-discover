@@ -5,10 +5,9 @@ let _redis: Redis | null = null;
 
 function getRedis(): Redis {
   if (!_redis) {
-    _redis = new Redis({
-      url: process.env.UPSTASH_REDIS_REST_URL!,
-      token: process.env.UPSTASH_REDIS_REST_TOKEN!,
-    });
+    // Reads UPSTASH_REDIS_REST_URL/TOKEN, falling back to the KV_REST_API_URL/TOKEN
+    // variables injected by the Vercel Upstash integration.
+    _redis = Redis.fromEnv();
   }
   return _redis;
 }
