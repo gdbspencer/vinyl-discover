@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getJob } from '@/lib/redis';
 
-export const maxDuration = 800;
+export const maxDuration = 300;
 import { JobStatusResponse } from '@/lib/types';
 
 export async function GET(

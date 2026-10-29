@@ -3,7 +3,7 @@ import { getJob, saveJob } from '@/lib/redis';
 import { DiscogsClient } from '@/lib/discogs';
 import { processJob } from '@/lib/recommendation';
 
-export const maxDuration = 800;
+export const maxDuration = 300;
 
 export async function POST(
   _req: NextRequest,

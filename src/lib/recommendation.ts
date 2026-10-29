@@ -2,7 +2,7 @@ import { JobState, ScoredResultEntry } from './types';
 import { DiscogsClient } from './discogs';
 import { saveJob, saveJobProgress } from './redis';
 
-const TIME_LIMIT = 780_000; // 780 seconds (13 minutes), leaving 20s buffer for saving state before Vercel's 800s limit
+const TIME_LIMIT = 280_000; // 280 seconds, leaving 20s buffer for saving state before Vercel's 300s limit (Hobby plan max)
 
 // Module-level in-memory cache for large data structures.
 // These are kept in memory during processing and only written to Redis
