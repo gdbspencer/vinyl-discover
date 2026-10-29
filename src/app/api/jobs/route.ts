@@ -15,7 +15,7 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { seeds, config } = body;
+    const { seeds, config, excludeReleaseIds } = body;
 
     // Validate seeds
     if (!Array.isArray(seeds) || seeds.length === 0 || seeds.length > 50) {
@@ -36,6 +36,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // Validate excludeReleaseIds — optional array of positive integers, max 5000
+    let validExcludeIds: number[] = [];
+    if (Array.isArray(excludeReleaseIds)) {
+      validExcludeIds = excludeReleaseIds
+        .filter((id: unknown) => typeof id === 'number' && Number.isInteger(id) && id > 0)
+        .slice(0, 5000);
+    }
+
     const jobId = crypto.randomUUID();
 
     const job: JobState = {
@@ -45,8 +53,7 @@ export async function POST(req: NextRequest) {
       config: {
         smart: config?.smart ?? false,
         minSharedSeeds: config?.smart ? 1 : (config?.minSharedSeeds ?? 1),
-        minCommon: config?.smart ? 1 : (config?.minCommon ?? 2),
-        resultLimit: Math.min(config?.resultLimit ?? 500, 500),
+        resultLimit: Math.min(config?.resultLimit ?? 650, 650),
       },
       progress: {
         phase: 'Starting...',
@@ -59,6 +66,7 @@ export async function POST(req: NextRequest) {
       processedUsers: [],
       pendingUsers: [],
       rawRecommendations: {},
+      excludeReleaseIds: validExcludeIds,
       scoringComplete: false,
       results: [],
       createdAt: Date.now(),

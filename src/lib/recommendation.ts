@@ -1,8 +1,36 @@
 import { JobState, ScoredResultEntry } from './types';
 import { DiscogsClient } from './discogs';
-import { saveJob } from './redis';
+import { saveJob, saveJobProgress } from './redis';
 
 const TIME_LIMIT = 780_000; // 780 seconds (13 minutes), leaving 20s buffer for saving state before Vercel's 800s limit
+
+// Module-level in-memory cache for large data structures.
+// These are kept in memory during processing and only written to Redis
+// at phase transitions or when yielding for continuation, to avoid
+// exceeding Upstash's 10MB request size limit on frequent progress saves.
+let inMemoryRawRecommendations: JobState['rawRecommendations'] | null = null;
+let inMemoryCandidateUsers: Record<string, string[]> | null = null;
+
+/** Load large fields from job into module-level memory, clearing them from the job object. */
+function hydrateInMemoryCache(job: JobState): void {
+  inMemoryRawRecommendations = job.rawRecommendations;
+  inMemoryCandidateUsers = job.candidateUsers;
+  // Clear from job so progress-only saves are small
+  job.rawRecommendations = {};
+  job.candidateUsers = {};
+}
+
+/** Write in-memory data back into the job state for a full Redis save. */
+function syncToJobState(job: JobState): void {
+  if (inMemoryRawRecommendations) job.rawRecommendations = inMemoryRawRecommendations;
+  if (inMemoryCandidateUsers) job.candidateUsers = inMemoryCandidateUsers;
+}
+
+/** Full save: sync in-memory data back into job and save to Redis. */
+async function fullSave(job: JobState): Promise<void> {
+  syncToJobState(job);
+  await saveJob(job);
+}
 
 function smartUserFilter(
   candidateUsers: Record<string, string[]>,
@@ -26,33 +54,70 @@ function smartUserFilter(
   };
 }
 
+function tasteTwinPreFilter(
+  rawRecommendations: JobState['rawRecommendations'],
+  candidateUsers: Record<string, string[]>,
+): { preFiltered: [string, JobState['rawRecommendations'][string]][]; tasteTwinThreshold: number } {
+  // Auto-calculate taste twin threshold
+  const allOverlaps = Object.values(candidateUsers).map(seeds => seeds.length);
+  const maxOverlap = Math.max(...allOverlaps, 0);
+
+  let tasteTwinThreshold: number;
+  if (allOverlaps.some(o => o >= 5)) tasteTwinThreshold = 5;
+  else if (allOverlaps.some(o => o >= 3)) tasteTwinThreshold = 3;
+  else if (allOverlaps.some(o => o >= 2)) tasteTwinThreshold = 2;
+  else tasteTwinThreshold = 1;
+
+  console.log(`[Pre-filter] Taste twin threshold: ${tasteTwinThreshold} (max overlap: ${maxOverlap})`);
+
+  // A record qualifies if its best collector has overlap >= threshold
+  const qualified = Object.entries(rawRecommendations)
+    .filter(([, data]) => data.bestCollectorOverlap >= tasteTwinThreshold);
+
+  console.log(`[Pre-filter] ${qualified.length} records endorsed by taste twins (threshold: ${tasteTwinThreshold})`);
+
+  // Two-pool cap at 1000 total
+  // Pool A: Top 500 by taste-twin support (best signal)
+  const poolA = [...qualified]
+    .sort((a, b) => b[1].tasteTwinSupport - a[1].tasteTwinSupport)
+    .slice(0, 500);
+
+  const poolAIds = new Set(poolA.map(([id]) => id));
+
+  // Pool B: Top 500 by bestCollectorOverlap, then weightedSupport
+  const poolB = qualified
+    .filter(([id]) => !poolAIds.has(id))
+    .sort((a, b) => {
+      if (b[1].bestCollectorOverlap !== a[1].bestCollectorOverlap) {
+        return b[1].bestCollectorOverlap - a[1].bestCollectorOverlap;
+      }
+      return b[1].weightedSupport - a[1].weightedSupport;
+    })
+    .slice(0, 500);
+
+  const preFiltered = [...poolA, ...poolB];
+  console.log(`[Pre-filter] Pool A: ${poolA.length} by taste-twin support, Pool B: ${poolB.length} by best collector overlap`);
+  console.log(`[Pre-filter] ${preFiltered.length} total candidates for scoring`);
+
+  return { preFiltered, tasteTwinThreshold };
+}
+
 async function scoreByRarity(
-  rawRecommendations: Record<string, number>,
-  minSupport: number,
-  cap: number,
+  preFilteredCandidates: [string, JobState['rawRecommendations'][string]][],
   discogs: DiscogsClient,
   job: JobState,
   shouldYield: () => boolean,
 ): Promise<{ scored: ScoredResultEntry[]; complete: boolean }> {
-  // Pass 1: Pre-filter by raw support count
   const SCORING_HARD_CAP = 1000;
-  const supportFiltered = Object.entries(rawRecommendations)
-    .filter(([, count]) => count >= minSupport)
-    .sort((a, b) => b[1] - a[1]);
+  const preFiltered = preFilteredCandidates.slice(0, SCORING_HARD_CAP);
 
-  if (supportFiltered.length > SCORING_HARD_CAP) {
-    console.log(`[Score] Capped scoring candidates from ${supportFiltered.length} to ${SCORING_HARD_CAP} (top by weighted support)`);
-  }
-
-  const preFiltered = supportFiltered.slice(0, SCORING_HARD_CAP).slice(0, cap);
-
-  // Set total scoring candidates once (before cap slicing) so progress is cumulative
+  // Set total scoring candidates once so progress is cumulative
   if (!job.scoringTotal) {
-    job.scoringTotal = Math.min(supportFiltered.length, SCORING_HARD_CAP);
+    job.scoringTotal = preFiltered.length;
   }
   const scoringOffset = job.scoredCount || 0;
 
-  console.log(`[Score] Pre-filtered ${preFiltered.length} candidates (support >= ${minSupport}) from ${Object.keys(rawRecommendations).length} total — overall ${scoringOffset} already scored of ${job.scoringTotal}`);
+  console.log(`[Score] ${preFiltered.length} candidates to score — overall ${scoringOffset} already scored of ${job.scoringTotal}`);
 
   // Hard cap check: if we've already scored enough, skip straight to ranking
   if (scoringOffset >= SCORING_HARD_CAP) {
@@ -71,13 +136,14 @@ async function scoreByRarity(
   // Skip items already scored in previous continuations
   const startIndex = scoringOffset;
   for (let i = startIndex; i < preFiltered.length; i++) {
-    const [releaseId, supportCount] = preFiltered[i];
+    const [releaseId, recData] = preFiltered[i];
+    const supportCount = recData.weightedSupport;
 
     const overallPos = i + 1;
     job.progress.currentStep = overallPos;
     job.progress.detail = `Scoring release ${overallPos} of ${job.scoringTotal}`;
 
-    if (i % 10 === 0) await saveJob(job);
+    if (i % 10 === 0) await saveJobProgress(job);
 
     try {
       const metadata = await discogs.getReleaseMetadata(parseInt(releaseId));
@@ -111,10 +177,10 @@ async function scoreByRarity(
         console.log(`[Score] Release ${releaseId}: no master, using individual ownership = ${globalOwners}`);
       }
 
-      const LIFT_SMOOTHING = 50; // Prevents ultra-rare records from dominating; increase for more mainstream results, decrease for rarer results
+      const LIFT_SMOOTHING = 10;
       const discoveryScore = supportCount / (globalOwners + LIFT_SMOOTHING);
 
-      console.log(`[Score] Release ${releaseId}: support=${supportCount}, globalOwners=${globalOwners}, lift=${discoveryScore.toFixed(4)}`);
+      console.log(`[Score] Release ${releaseId}: weighted=${supportCount}, bestOverlap=${recData.bestCollectorOverlap}, owners=${globalOwners}, lift=${discoveryScore.toFixed(4)}`);
 
       scored.push({
         releaseId: parseInt(releaseId),
@@ -143,14 +209,14 @@ async function scoreByRarity(
       job.scoredCount = i + 1;
       job.partialScoredResults = scored;
       console.log(`[Score] Hard cap reached at ${job.scoredCount} scored records, moving to ranking`);
-      await saveJob(job);
+      await saveJobProgress(job);
       return { scored, complete: true };
     }
 
     if (shouldYield()) {
       job.scoredCount = i + 1;
       job.partialScoredResults = scored;
-      await saveJob(job);
+      await saveJobProgress(job);
       return { scored, complete: false };
     }
   }
@@ -169,6 +235,9 @@ export async function processJob(
     return Date.now() - startTime > TIME_LIMIT;
   }
 
+  // Hydrate in-memory cache from job state (loaded from Redis)
+  hydrateInMemoryCache(job);
+
   try {
     // Phase 1: Candidate Harvesting
     if (job.status === 'pending' || job.status === 'harvesting') {
@@ -181,7 +250,10 @@ export async function processJob(
       );
 
       for (const seedId of unprocessedSeeds) {
-        if (shouldYield()) return job;
+        if (shouldYield()) {
+          await fullSave(job);
+          return job;
+        }
 
         const seedIndex = job.seeds.indexOf(seedId);
         job.progress.currentStep = seedIndex + 1;
@@ -189,39 +261,45 @@ export async function processJob(
 
         // Get contributors + marketplace sellers for this release
         const users = await discogs.harvestUsersForRelease(seedId, shouldYield);
-        if (shouldYield()) return job;
+        if (shouldYield()) {
+          await fullSave(job);
+          return job;
+        }
 
         console.log(`[Harvest] Release ${seedId}: found ${users.length} users (via master expansion)`);
 
-        // Add each user to the candidate map
+        // Add each user to the in-memory candidate map
         for (const username of users) {
-          if (!job.candidateUsers[username]) {
-            job.candidateUsers[username] = [];
+          if (!inMemoryCandidateUsers![username]) {
+            inMemoryCandidateUsers![username] = [];
           }
-          if (!job.candidateUsers[username].includes(String(seedId))) {
-            job.candidateUsers[username].push(String(seedId));
+          if (!inMemoryCandidateUsers![username].includes(String(seedId))) {
+            inMemoryCandidateUsers![username].push(String(seedId));
           }
         }
 
         job.processedSeeds.push(seedId);
-        await saveJob(job);
+        await saveJobProgress(job);
       }
 
-      // All seeds processed — filter candidates by minSharedSeeds
-      console.log(`[Filter] ${Object.keys(job.candidateUsers).length} total unique users found`);
+      // All seeds processed — full save with candidateUsers for phase transition
+      await fullSave(job);
+
+      // Filter candidates by minSharedSeeds
+      console.log(`[Filter] ${Object.keys(inMemoryCandidateUsers!).length} total unique users found`);
 
       let qualifiedUsers: string[];
 
       if (job.config.smart) {
         const { filteredUsers, chosenMinSharedSeeds } = smartUserFilter(
-          job.candidateUsers,
+          inMemoryCandidateUsers!,
           job.seeds.length,
         );
         job.chosenMinSharedSeeds = chosenMinSharedSeeds;
         qualifiedUsers = filteredUsers;
-        console.log(`[Smart] User filter: chose minSharedSeeds=${chosenMinSharedSeeds} (gives ${filteredUsers.length} users out of ${Object.keys(job.candidateUsers).length} candidates)`);
+        console.log(`[Smart] User filter: chose minSharedSeeds=${chosenMinSharedSeeds} (gives ${filteredUsers.length} users out of ${Object.keys(inMemoryCandidateUsers!).length} candidates)`);
       } else {
-        qualifiedUsers = Object.entries(job.candidateUsers)
+        qualifiedUsers = Object.entries(inMemoryCandidateUsers!)
           .filter(([, seeds]) => seeds.length >= job.config.minSharedSeeds)
           .map(([username]) => username);
         console.log(`[Filter] ${qualifiedUsers.length} users with >= ${job.config.minSharedSeeds} shared seeds`);
@@ -246,9 +324,14 @@ export async function processJob(
       job.progress.totalSteps = job.pendingUsers.length + job.processedUsers.length;
 
       const seedSet = new Set(job.seeds.map(String));
+      const excludeSet = new Set((job.excludeReleaseIds || []).map(String));
+      let excludedCount = 0;
 
       while (job.pendingUsers.length > 0) {
-        if (shouldYield()) return job;
+        if (shouldYield()) {
+          await fullSave(job);
+          return job;
+        }
 
         const username = job.pendingUsers[0];
         job.progress.currentStep = job.processedUsers.length + 1;
@@ -257,11 +340,17 @@ export async function processJob(
         try {
           // Fetch collection
           const collection = await discogs.getUserCollection(username, shouldYield);
-          if (shouldYield()) return job;
+          if (shouldYield()) {
+            await fullSave(job);
+            return job;
+          }
 
           // Fetch wantlist
           const wantlist = await discogs.getUserWantlist(username, shouldYield);
-          if (shouldYield()) return job;
+          if (shouldYield()) {
+            await fullSave(job);
+            return job;
+          }
 
           // Combine and count
           const allReleases = new Set([
@@ -270,13 +359,28 @@ export async function processJob(
           ]);
 
           // Weight by seed overlap: taste twins (many shared seeds) contribute more
-          const seedOverlap = job.candidateUsers[username]?.length || 1;
+          const seedOverlap = inMemoryCandidateUsers![username]?.length || 1;
           console.log(`[Analyze] User ${username}: seed overlap = ${seedOverlap}, contributing weight ${seedOverlap} to their ${allReleases.size} records`);
 
           for (const releaseId of allReleases) {
-            if (seedSet.has(releaseId)) continue; // Skip seed releases
-            job.rawRecommendations[releaseId] =
-              (job.rawRecommendations[releaseId] || 0) + seedOverlap;
+            if (seedSet.has(releaseId)) continue;
+            if (excludeSet.has(releaseId)) { excludedCount++; continue; }
+
+            if (!inMemoryRawRecommendations![releaseId]) {
+              inMemoryRawRecommendations![releaseId] = {
+                weightedSupport: 0,
+                bestCollectorOverlap: 0,
+                tasteTwinSupport: 0,
+              };
+            }
+
+            const rec = inMemoryRawRecommendations![releaseId];
+            rec.weightedSupport += seedOverlap;
+            rec.bestCollectorOverlap = Math.max(rec.bestCollectorOverlap, seedOverlap);
+
+            if (seedOverlap >= 3) {
+              rec.tasteTwinSupport += seedOverlap;
+            }
           }
         } catch (err) {
           // Skip users with private profiles or errors, but log for debugging
@@ -285,11 +389,20 @@ export async function processJob(
 
         job.pendingUsers.shift();
         job.processedUsers.push(username);
-        await saveJob(job);
+        await saveJobProgress(job);
       }
 
-      console.log(`[Analyze] ${Object.keys(job.rawRecommendations).length} unique releases found across ${job.processedUsers.length} users (weighted by seed overlap)`);
+      if (excludedCount > 0) {
+        console.log(`[Phase 2] Skipped ${excludedCount} excluded releases across ${job.processedUsers.length} collectors`);
+      }
+      console.log(`[Analyze] ${Object.keys(inMemoryRawRecommendations!).length} unique releases found across ${job.processedUsers.length} users (weighted by seed overlap)`);
+
+      // Clear candidateUsers — no longer needed after Phase 2
+      inMemoryCandidateUsers = {};
       job.status = 'filtering';
+
+      // Full save with rawRecommendations (but without candidateUsers) at phase transition
+      await fullSave(job);
     }
 
     // Phase 3: Scoring & Filtering
@@ -297,91 +410,78 @@ export async function processJob(
       job.progress.phase = 'Scoring recommendations...';
       job.progress.currentStep = 0;
 
-      if (job.config.smart) {
-        // Smart mode: use low support threshold, let rarity scoring sort it out
-        const minSupport = Math.max(2, 1);
-        const { scored, complete } = await scoreByRarity(
-          job.rawRecommendations,
-          minSupport,
-          500,
-          discogs,
-          job,
-          shouldYield,
-        );
+      // Taste-twin pre-filter — use in-memory data, fall back to job state for continuations
+      const rawRecs = Object.keys(inMemoryRawRecommendations!).length > 0
+        ? inMemoryRawRecommendations!
+        : job.rawRecommendations;
+      const candUsers = Object.keys(inMemoryCandidateUsers || {}).length > 0
+        ? inMemoryCandidateUsers!
+        : job.candidateUsers;
 
-        if (!complete) return job;
+      const { preFiltered, tasteTwinThreshold } = tasteTwinPreFilter(
+        rawRecs,
+        candUsers,
+      );
+      job.chosenTasteTwinThreshold = tasteTwinThreshold;
 
-        // Sort by discovery score descending
-        scored.sort((a, b) => b.discoveryScore - a.discoveryScore);
+      const { scored, complete } = await scoreByRarity(
+        preFiltered,
+        discogs,
+        job,
+        shouldYield,
+      );
 
-        // Find cutoff that gives 50-200 results
-        let finalResults: ScoredResultEntry[];
-        if (scored.length > 500) {
-          finalResults = scored.slice(0, 500);
-        } else {
-          finalResults = scored;
-        }
-
-        finalResults = finalResults.slice(0, job.config.resultLimit);
-
-        job.results = finalResults.map((r, index) => ({
-          releaseId: r.releaseId,
-          supportCount: r.supportCount,
-          discoveryScore: r.discoveryScore,
-          globalOwners: r.globalOwners,
-          rank: index + 1,
-          title: r.title,
-          artist: r.artist,
-          year: r.year,
-          genres: r.genres,
-          styles: r.styles,
-          thumbUrl: r.thumb,
-          discogsUrl: `https://www.discogs.com/release/${r.releaseId}`,
-        }));
-
-        job.chosenMinCommon = minSupport;
-      } else {
-        // Manual mode: score by rarity using the user's minCommon threshold
-        const { scored, complete } = await scoreByRarity(
-          job.rawRecommendations,
-          job.config.minCommon,
-          500,
-          discogs,
-          job,
-          shouldYield,
-        );
-
-        if (!complete) return job;
-
-        scored.sort((a, b) => b.discoveryScore - a.discoveryScore);
-        const limited = scored.slice(0, job.config.resultLimit);
-
-        job.results = limited.map((r, index) => ({
-          releaseId: r.releaseId,
-          supportCount: r.supportCount,
-          discoveryScore: r.discoveryScore,
-          globalOwners: r.globalOwners,
-          rank: index + 1,
-          title: r.title,
-          artist: r.artist,
-          year: r.year,
-          genres: r.genres,
-          styles: r.styles,
-          thumbUrl: r.thumb,
-          discogsUrl: `https://www.discogs.com/release/${r.releaseId}`,
-        }));
-
-        console.log(`[Results] ${job.results.length} recommendations after scoring (minCommon=${job.config.minCommon})`);
+      if (!complete) {
+        await fullSave(job);
+        return job;
       }
+
+      // Sort by discovery score descending
+      scored.sort((a, b) => b.discoveryScore - a.discoveryScore);
+
+      // Smart mode result tuning: aim for 50-650 results
+      let finalResults: ScoredResultEntry[];
+      if (job.config.smart) {
+        if (scored.length < 50) {
+          // Fewer than 50 candidates — take everything
+          finalResults = scored;
+        } else if (scored.length > 500) {
+          // More than 500 candidates — take top 650 by lift score
+          finalResults = scored.slice(0, 650);
+        } else {
+          finalResults = scored.slice(0, job.config.resultLimit);
+        }
+      } else {
+        finalResults = scored.slice(0, job.config.resultLimit);
+      }
+
+      // Look up bestCollectorOverlap for each result
+      job.results = finalResults.map((r, index) => ({
+        releaseId: r.releaseId,
+        supportCount: r.supportCount,
+        discoveryScore: r.discoveryScore,
+        globalOwners: r.globalOwners,
+        bestCollectorOverlap: rawRecs[String(r.releaseId)]?.bestCollectorOverlap,
+        rank: index + 1,
+        title: r.title,
+        artist: r.artist,
+        year: r.year,
+        genres: r.genres,
+        styles: r.styles,
+        thumbUrl: r.thumb,
+        discogsUrl: `https://www.discogs.com/release/${r.releaseId}`,
+      }));
+
+      console.log(`[Results] ${job.results.length} recommendations (taste twin threshold: ${tasteTwinThreshold})`);
 
       job.scoringComplete = true;
       job.status = 'complete';
       job.progress.currentStep = job.progress.totalSteps;
       job.progress.detail = `Found ${job.results.length} recommendations`;
 
-      console.log(`[Results] Top 5 by discovery score:`);
+      console.log(`[Results] Top 5 by lift score:`);
       job.results.slice(0, 5).forEach(r => {
-        console.log(`  Release ${r.releaseId}: support=${r.supportCount}, owners=${r.globalOwners}, score=${r.discoveryScore?.toFixed(2)}`);
+        console.log(`  Release ${r.releaseId}: overlap=${r.bestCollectorOverlap}, owners=${r.globalOwners}, lift=${r.discoveryScore?.toFixed(4)}${r.bestCollectorOverlap && r.bestCollectorOverlap >= 5 ? ' — Taste twin pick' : r.bestCollectorOverlap && r.bestCollectorOverlap >= 3 ? ' — Strong match' : ''}${r.globalOwners != null && r.globalOwners < 1000 ? ', Rare find' : ''}`);
       });
     }
   } catch (err) {
@@ -390,5 +490,7 @@ export async function processJob(
     job.error = 'An error occurred while processing your request. Please try again.';
   }
 
+  // Sync in-memory data back to job state before returning to caller
+  syncToJobState(job);
   return job;
 }

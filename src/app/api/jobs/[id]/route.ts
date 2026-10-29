@@ -31,7 +31,7 @@ export async function GET(
       totalRecommendations: Object.keys(job.rawRecommendations).length,
     },
     chosenMinSharedSeeds: job.chosenMinSharedSeeds,
-    chosenMinCommon: job.chosenMinCommon,
+    chosenTasteTwinThreshold: job.chosenTasteTwinThreshold,
   };
 
   return NextResponse.json(response);

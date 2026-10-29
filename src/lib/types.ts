@@ -15,7 +15,6 @@ export interface ScoredResultEntry {
 export interface JobConfig {
   smart: boolean;
   minSharedSeeds: number;
-  minCommon: number;
   resultLimit: number;
 }
 
@@ -37,14 +36,19 @@ export interface JobState {
   processedSeeds: number[];                 // Seeds already harvested
   processedUsers: string[];                 // Users already analyzed
   pendingUsers: string[];                   // Users still to process
-  rawRecommendations: Record<string, number>; // releaseId → support count
+  rawRecommendations: Record<string, {
+    weightedSupport: number;
+    bestCollectorOverlap: number;
+    tasteTwinSupport: number;
+  }>;
   // Scoring progress (cumulative across continuations)
   scoringTotal?: number;   // Total candidates to score
   scoredCount?: number;    // How many scored so far (cumulative)
   partialScoredResults?: ScoredResultEntry[]; // Accumulated scored results across continuations
   // Smart mode chosen values
   chosenMinSharedSeeds?: number;
-  chosenMinCommon?: number;
+  chosenTasteTwinThreshold?: number;
+  excludeReleaseIds: number[];  // Release IDs to exclude from results (previous rounds)
   scoringComplete: boolean;
   // Final output
   results: Recommendation[];
@@ -59,6 +63,7 @@ export interface Recommendation {
   rank: number;
   discoveryScore?: number;
   globalOwners?: number;
+  bestCollectorOverlap?: number;
   // Enrichment fields (populated in phase 2)
   title?: string;
   artist?: string;
@@ -97,5 +102,5 @@ export interface JobStatusResponse {
   error?: string;
   stats: JobStats;
   chosenMinSharedSeeds?: number;
-  chosenMinCommon?: number;
+  chosenTasteTwinThreshold?: number;
 }

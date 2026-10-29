@@ -20,6 +20,40 @@ export async function saveJob(job: JobState): Promise<void> {
   await getRedis().set(`job:${job.id}`, JSON.stringify(job), { ex: JOB_TTL });
 }
 
+/**
+ * Saves only lightweight progress fields to Redis, avoiding large data
+ * like rawRecommendations and candidateUsers. This keeps frequent
+ * mid-loop saves well under Upstash's 10MB request size limit.
+ */
+export async function saveJobProgress(job: JobState): Promise<void> {
+  const progressOnly: Partial<JobState> & { id: string; updatedAt: number } = {
+    id: job.id,
+    status: job.status,
+    progress: job.progress,
+    processedSeeds: job.processedSeeds,
+    processedUsers: job.processedUsers,
+    pendingUsers: job.pendingUsers,
+    seeds: job.seeds,
+    config: job.config,
+    excludeReleaseIds: job.excludeReleaseIds,
+    scoringComplete: job.scoringComplete,
+    scoringTotal: job.scoringTotal,
+    scoredCount: job.scoredCount,
+    partialScoredResults: job.partialScoredResults,
+    results: job.results,
+    error: job.error,
+    createdAt: job.createdAt,
+    updatedAt: Date.now(),
+    chosenMinSharedSeeds: job.chosenMinSharedSeeds,
+    chosenTasteTwinThreshold: job.chosenTasteTwinThreshold,
+    // Intentionally omit rawRecommendations and candidateUsers
+    rawRecommendations: {},
+    candidateUsers: {},
+  };
+  job.updatedAt = progressOnly.updatedAt;
+  await getRedis().set(`job:${job.id}`, JSON.stringify(progressOnly), { ex: JOB_TTL });
+}
+
 export async function getJob(id: string): Promise<JobState | null> {
   const data = await getRedis().get<string>(`job:${id}`);
   if (!data) return null;

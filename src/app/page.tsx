@@ -10,6 +10,18 @@ import { JobProgress, JobStats, JobState, Recommendation, JobStatusResponse } fr
 
 type AppState = 'idle' | 'submitting' | 'processing' | 'completing' | 'enriching' | 'complete' | 'error';
 
+interface SavedSession {
+  seeds: number[];
+  results: Recommendation[];
+  round: number;
+  heartedIds: number[];
+  seenReleaseIds: number[];
+  savedAt: number;
+}
+
+const STORAGE_KEY = 'vinyl-discover-session';
+const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
 function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -18,9 +30,8 @@ export default function Home() {
   const [appState, setAppState] = useState<AppState>('idle');
   const [smart, setSmart] = useState(true);
   const [minSharedSeeds, setMinSharedSeeds] = useState(1);
-  const [minCommon, setMinCommon] = useState(2);
   const [chosenMinSharedSeeds, setChosenMinSharedSeeds] = useState<number | undefined>();
-  const [chosenMinCommon, setChosenMinCommon] = useState<number | undefined>();
+  const [chosenTasteTwinThreshold, setChosenTasteTwinThreshold] = useState<number | undefined>();
   const [progress, setProgress] = useState<JobProgress>({
     phase: '',
     currentStep: 0,
@@ -39,6 +50,14 @@ export default function Home() {
   const abortRef = useRef<AbortController | null>(null);
   const isContinueRunning = useRef(false);
 
+  // Iterative refinement state
+  const [originalSeeds, setOriginalSeeds] = useState<number[]>([]);
+  const [heartedIds, setHeartedIds] = useState<Set<number>>(new Set());
+  const [seenReleaseIds, setSeenReleaseIds] = useState<Set<number>>(new Set());
+  const [round, setRound] = useState(1);
+  const [showRestoreBanner, setShowRestoreBanner] = useState(false);
+  const [restoredDate, setRestoredDate] = useState<string>('');
+
   // Abort any in-flight polling when the component unmounts
   useEffect(() => {
     return () => {
@@ -46,7 +65,76 @@ export default function Home() {
     };
   }, []);
 
-  const runJob = useCallback(async (seeds: number[]) => {
+  // Load saved session on mount
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const session: SavedSession = JSON.parse(raw);
+      if (Date.now() - session.savedAt > MAX_AGE_MS) {
+        localStorage.removeItem(STORAGE_KEY);
+        return;
+      }
+      setOriginalSeeds(session.seeds);
+      setResults(session.results);
+      setRound(session.round);
+      setHeartedIds(new Set(session.heartedIds));
+      setSeenReleaseIds(new Set(session.seenReleaseIds));
+      setRestoredDate(
+        new Date(session.savedAt).toLocaleDateString('en-GB', {
+          day: 'numeric',
+          month: 'long',
+        })
+      );
+      setAppState('complete');
+      setShowRestoreBanner(true);
+    } catch {
+      // Corrupted data — ignore
+    }
+  }, []);
+
+  // Save session whenever results or hearts change
+  useEffect(() => {
+    if (results.length === 0) return;
+    const session: SavedSession = {
+      seeds: originalSeeds,
+      results,
+      round,
+      heartedIds: [...heartedIds],
+      seenReleaseIds: [...seenReleaseIds],
+      savedAt: Date.now(),
+    };
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+    } catch {
+      // localStorage full or unavailable — silently fail
+    }
+  }, [results, heartedIds, originalSeeds, round, seenReleaseIds]);
+
+  const clearSession = useCallback(() => {
+    localStorage.removeItem(STORAGE_KEY);
+    setShowRestoreBanner(false);
+    setResults([]);
+    setOriginalSeeds([]);
+    setHeartedIds(new Set());
+    setSeenReleaseIds(new Set());
+    setRound(1);
+    setAppState('idle');
+  }, []);
+
+  const toggleHeart = useCallback((releaseId: number) => {
+    setHeartedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(releaseId)) {
+        next.delete(releaseId);
+      } else {
+        next.add(releaseId);
+      }
+      return next;
+    });
+  }, []);
+
+  const runJob = useCallback(async (seeds: number[], excludeReleaseIds?: number[]) => {
     // Abort any previous in-flight job
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -59,7 +147,7 @@ export default function Home() {
     setJobStatus('pending');
     setStats({ totalCandidateUsers: 0, processedUsers: 0, totalRecommendations: 0 });
     setChosenMinSharedSeeds(undefined);
-    setChosenMinCommon(undefined);
+    setChosenTasteTwinThreshold(undefined);
     isContinueRunning.current = false;
 
     try {
@@ -70,8 +158,9 @@ export default function Home() {
         body: JSON.stringify({
           seeds,
           config: smart
-            ? { smart: true, resultLimit: 200 }
-            : { smart: false, minSharedSeeds, minCommon, resultLimit: 100 },
+            ? { smart: true, resultLimit: 650 }
+            : { smart: false, minSharedSeeds, resultLimit: 100 },
+          excludeReleaseIds,
         }),
         signal,
       });
@@ -97,13 +186,23 @@ export default function Home() {
           setProgress(status.progress);
           setTotalCollectors(status.progress.totalSteps);
           setChosenMinSharedSeeds(status.chosenMinSharedSeeds);
-          setChosenMinCommon(status.chosenMinCommon);
+          setChosenTasteTwinThreshold(status.chosenTasteTwinThreshold);
 
           // Brief pause so user sees completion state
           setAppState('completing');
           await sleep(1500);
 
           setResults(status.results);
+
+          // Track all result release IDs as seen
+          setSeenReleaseIds((prev) => {
+            const next = new Set(prev);
+            for (const r of status.results) {
+              next.add(r.releaseId);
+            }
+            return next;
+          });
+
           break;
         }
 
@@ -157,7 +256,25 @@ export default function Home() {
       setError(err instanceof Error ? err.message : 'Something went wrong');
       setAppState('error');
     }
-  }, [smart, minSharedSeeds, minCommon]);
+  }, [smart, minSharedSeeds]);
+
+  const handleInitialSubmit = useCallback((seeds: number[]) => {
+    localStorage.removeItem(STORAGE_KEY);
+    setShowRestoreBanner(false);
+    setOriginalSeeds(seeds);
+    setHeartedIds(new Set());
+    setSeenReleaseIds(new Set());
+    setRound(1);
+    runJob(seeds);
+  }, [runJob]);
+
+  const generateMore = useCallback(() => {
+    const newSeeds = [...originalSeeds, ...heartedIds];
+    const excludeIds = [...seenReleaseIds];
+
+    setRound((prev) => prev + 1);
+    runJob(newSeeds, excludeIds);
+  }, [originalSeeds, heartedIds, seenReleaseIds, runJob]);
 
   const isProcessing = appState === 'submitting' || appState === 'processing' || appState === 'completing';
   const showProgress = isProcessing;
@@ -178,14 +295,12 @@ export default function Home() {
       <div className="space-y-8">
         {/* Input section */}
         <section className="grid gap-6 md:grid-cols-2">
-          <SeedInput onSubmit={runJob} disabled={isProcessing || appState === 'enriching'} />
+          <SeedInput onSubmit={handleInitialSubmit} disabled={isProcessing || appState === 'enriching'} />
           <ParameterControls
             smart={smart}
             onSmartChange={setSmart}
             minSharedSeeds={minSharedSeeds}
-            minCommon={minCommon}
             onMinSharedSeedsChange={setMinSharedSeeds}
-            onMinCommonChange={setMinCommon}
             disabled={isProcessing || appState === 'enriching'}
           />
         </section>
@@ -216,13 +331,50 @@ export default function Home() {
           </div>
         )}
 
+        {/* Restore banner */}
+        {showRestoreBanner && showResults && (
+          <div className="flex items-center justify-between rounded-md border border-zinc-800 bg-zinc-900 px-4 py-3 text-sm">
+            <p className="text-zinc-300">
+              Restored your session from {restoredDate} — {results.length} recommendation{results.length !== 1 ? 's' : ''}, {heartedIds.size} favourite{heartedIds.size !== 1 ? 's' : ''}
+            </p>
+            <div className="flex gap-2">
+              <button
+                onClick={() => setShowRestoreBanner(false)}
+                className="rounded-md bg-zinc-800 px-3 py-1 text-xs font-medium text-zinc-300 hover:bg-zinc-700"
+              >
+                Continue
+              </button>
+              <button
+                onClick={clearSession}
+                className="rounded-md bg-zinc-800 px-3 py-1 text-xs font-medium text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
+              >
+                Start Fresh
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Exclusion size warning */}
+        {seenReleaseIds.size > 5000 && showResults && (
+          <p className="text-xs text-amber-400">
+            You&apos;ve explored a lot! Results may be limited.
+          </p>
+        )}
+
         {/* Results */}
         {showResults && (
           <ResultsGrid
             results={results}
             totalCollectors={totalCollectors}
             chosenMinSharedSeeds={chosenMinSharedSeeds}
-            chosenMinCommon={chosenMinCommon}
+            chosenTasteTwinThreshold={chosenTasteTwinThreshold}
+            heartedIds={heartedIds}
+            onToggleHeart={toggleHeart}
+            round={round}
+            originalSeedCount={originalSeeds.length}
+            onGenerateMore={generateMore}
+            isGenerating={isProcessing || appState === 'enriching'}
+            seeds={originalSeeds}
           />
         )}
 
