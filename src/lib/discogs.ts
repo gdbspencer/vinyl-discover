@@ -66,6 +66,12 @@ async function discogsGet(path: string): Promise<Response> {
     }
   }
 
+  if (!res.ok) {
+    // Callers treat failures as empty results, so surface them here.
+    // Log the path only — the full URL contains the API key and secret.
+    console.error(`[Discogs] ${res.status} ${res.statusText} for ${path}`);
+  }
+
   return res;
 }
 
