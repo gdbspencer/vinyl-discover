@@ -10,7 +10,17 @@ function authParams(): string {
   return `key=${process.env.DISCOGS_CONSUMER_KEY}&secret=${process.env.DISCOGS_CONSUMER_SECRET}`;
 }
 
-async function throttle(): Promise<void> {
+/**
+ * Sleep for ms, but never past the deadline. Waits here (rate limiting, retries)
+ * can be up to ~60s, so without the cap a function can blow through Vercel's
+ * maxDuration before the caller's shouldYield() check gets a chance to run.
+ */
+function sleep(ms: number, deadline: number): Promise<void> {
+  const capped = Math.min(ms, Math.max(0, deadline - Date.now()));
+  return new Promise((r) => setTimeout(r, capped));
+}
+
+async function throttle(deadline: number): Promise<void> {
   const now = Date.now();
   // Clean old timestamps (older than 60s)
   recentRequests = recentRequests.filter((t) => now - t < 60_000);
@@ -19,13 +29,13 @@ async function throttle(): Promise<void> {
     // Wait until oldest request falls out of the 60s window
     const oldest = recentRequests[0] || now;
     const waitMs = Math.max(0, 60_000 - (now - oldest)) + 1000;
-    await new Promise((r) => setTimeout(r, waitMs));
+    await sleep(waitMs, deadline);
     recentRequests = recentRequests.filter((t) => Date.now() - t < 60_000);
   }
 }
 
-async function discogsGet(path: string): Promise<Response> {
-  await throttle();
+async function discogsGet(path: string, deadline: number = Infinity): Promise<Response> {
+  await throttle(deadline);
 
   const separator = path.includes('?') ? '&' : '?';
   const url = `${BASE_URL}${path}${separator}${authParams()}`;
@@ -44,15 +54,19 @@ async function discogsGet(path: string): Promise<Response> {
 
   if (res.status === 429) {
     const retryAfter = parseInt(res.headers.get('Retry-After') || '60', 10);
-    await new Promise((r) => setTimeout(r, retryAfter * 1000));
-    return discogsGet(path); // retry
+    // Out of time: return the 429 so the caller yields rather than retrying
+    if (Date.now() + retryAfter * 1000 < deadline) {
+      await sleep(retryAfter * 1000, deadline);
+      return discogsGet(path, deadline); // retry
+    }
   }
 
   if (res.status >= 500) {
     // Retry with backoff up to 3 times, going through throttle each time
     for (let attempt = 0; attempt < 3; attempt++) {
-      await new Promise((r) => setTimeout(r, (2 ** attempt) * 1000));
-      await throttle();
+      await sleep((2 ** attempt) * 1000, deadline);
+      if (Date.now() >= deadline) break;
+      await throttle(deadline);
       recentRequests.push(Date.now());
       const retry = await fetch(url, {
         headers: {
@@ -84,6 +98,7 @@ async function fetchAllPages<T>(
   extractItems: (data: Record<string, unknown>) => T[],
   shouldYield?: () => boolean,
   maxPages?: number,
+  deadline: number = Infinity,
 ): Promise<{ items: T[]; complete: boolean; lastPage: number; totalItems?: number }> {
   const allItems: T[] = [];
   let page = 1;
@@ -95,7 +110,7 @@ async function fetchAllPages<T>(
     if (maxPages && page > maxPages) return { items: allItems, complete: false, lastPage: page - 1, totalItems };
 
     const separator = basePath.includes('?') ? '&' : '?';
-    const res = await discogsGet(`${basePath}${separator}page=${page}&per_page=${perPage}`);
+    const res = await discogsGet(`${basePath}${separator}page=${page}&per_page=${perPage}`, deadline);
 
     if (!res.ok) break;
 
@@ -112,6 +127,13 @@ async function fetchAllPages<T>(
 }
 
 export class DiscogsClient {
+  /** Absolute time (ms) after which rate-limit and retry waits are cut short. */
+  private deadline = Infinity;
+
+  setDeadline(deadline: number): void {
+    this.deadline = deadline;
+  }
+
   /**
    * Get users from the release page (contributors + submitter) and the master_id.
    * Combines both pieces of data from a single API call.
@@ -121,7 +143,7 @@ export class DiscogsClient {
     shouldYield?: () => boolean,
   ): Promise<{ users: string[]; masterId: number | null }> {
     if (shouldYield?.()) return { users: [], masterId: null };
-    const res = await discogsGet(`/releases/${releaseId}`);
+    const res = await discogsGet(`/releases/${releaseId}`, this.deadline);
     if (!res.ok) return { users: [], masterId: null };
 
     const data = await res.json() as Record<string, unknown>;
@@ -169,7 +191,7 @@ export class DiscogsClient {
     while (page <= maxPages) {
       if (shouldYield?.()) break;
 
-      const res = await discogsGet(`/masters/${masterId}/versions?page=${page}&per_page=100`);
+      const res = await discogsGet(`/masters/${masterId}/versions?page=${page}&per_page=100`, this.deadline);
       if (!res.ok) break;
 
       const data = await res.json() as PaginatedResponse & Record<string, unknown>;
@@ -244,6 +266,7 @@ export class DiscogsClient {
       },
       shouldYield,
       maxPages,
+      this.deadline,
     );
     if (!complete && totalItems) {
       console.log(`[Cap] User ${username} collection capped at 5000 (total: ${totalItems})`);
@@ -267,6 +290,7 @@ export class DiscogsClient {
       },
       shouldYield,
       maxPages,
+      this.deadline,
     );
     if (!complete && totalItems) {
       console.log(`[Cap] User ${username} wantlist capped at 5000 (total: ${totalItems})`);
@@ -279,7 +303,7 @@ export class DiscogsClient {
    * Sums stats.community.in_collection from the first page of versions.
    */
   async getMasterTotalOwnership(masterId: number): Promise<number> {
-    const res = await discogsGet(`/masters/${masterId}/versions?per_page=100&page=1`);
+    const res = await discogsGet(`/masters/${masterId}/versions?per_page=100&page=1`, this.deadline);
     if (!res.ok) return 0;
 
     const data = await res.json() as Record<string, unknown>;
@@ -297,7 +321,7 @@ export class DiscogsClient {
    * Get release metadata.
    */
   async getReleaseMetadata(releaseId: number): Promise<DiscogsRelease | null> {
-    const res = await discogsGet(`/releases/${releaseId}`);
+    const res = await discogsGet(`/releases/${releaseId}`, this.deadline);
     if (!res.ok) return null;
 
     const data = await res.json() as Record<string, unknown>;

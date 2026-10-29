@@ -235,6 +235,9 @@ export async function processJob(
     return Date.now() - startTime > TIME_LIMIT;
   }
 
+  // Stop Discogs rate-limit/retry waits at the same point, so they can't push us past maxDuration
+  discogs.setDeadline(startTime + TIME_LIMIT);
+
   // Hydrate in-memory cache from job state (loaded from Redis)
   hydrateInMemoryCache(job);
 
