@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getJob, saveJob } from '@/lib/redis';
+import { getJob } from '@/lib/redis';
 import { DiscogsClient } from '@/lib/discogs';
 import { processJob } from '@/lib/recommendation';
 
@@ -32,8 +32,8 @@ export async function POST(
 
   const discogs = new DiscogsClient();
   const startTime = Date.now();
+  // processJob saves a checkpoint before returning
   const updatedJob = await processJob(job, discogs, startTime);
-  await saveJob(updatedJob);
 
   return NextResponse.json({
     id: updatedJob.id,

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getJob } from '@/lib/redis';
+import { getJobStatus } from '@/lib/redis';
 
 export const maxDuration = 300;
 import { JobStatusResponse } from '@/lib/types';
@@ -9,27 +9,28 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> },
 ) {
   const { id } = await params;
-  const job = await getJob(id);
+  const record = await getJobStatus(id);
 
-  if (!job) {
+  if (!record) {
     return NextResponse.json(
       { error: 'Job expired or not found. Please start a new search.' },
       { status: 404 },
     );
   }
 
+  // Status, progress and stats come from the live progress record, which is updated
+  // after every step. Everything else comes from the last checkpoint.
+  const { job, live } = record;
+  const status = live?.status ?? job.status;
+
   const response: JobStatusResponse = {
     id: job.id,
-    status: job.status,
-    progress: job.progress,
+    status,
+    progress: live?.progress ?? job.progress,
     results: job.results,
-    needsContinuation: job.status !== 'complete' && job.status !== 'error',
+    needsContinuation: status !== 'complete' && status !== 'error',
     error: job.error,
-    stats: {
-      totalCandidateUsers: Object.keys(job.candidateUsers).length,
-      processedUsers: job.processedUsers.length,
-      totalRecommendations: Object.keys(job.rawRecommendations).length,
-    },
+    stats: live?.stats ?? { totalCandidateUsers: 0, processedUsers: 0, totalRecommendations: 0 },
     chosenMinSharedSeeds: job.chosenMinSharedSeeds,
     chosenTasteTwinThreshold: job.chosenTasteTwinThreshold,
   };

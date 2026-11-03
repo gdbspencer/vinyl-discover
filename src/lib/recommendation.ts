@@ -4,34 +4,6 @@ import { saveJob, saveJobProgress } from './redis';
 
 const TIME_LIMIT = 280_000; // 280 seconds, leaving 20s buffer for saving state before Vercel's 300s limit (Hobby plan max)
 
-// Module-level in-memory cache for large data structures.
-// These are kept in memory during processing and only written to Redis
-// at phase transitions or when yielding for continuation, to avoid
-// exceeding Upstash's 10MB request size limit on frequent progress saves.
-let inMemoryRawRecommendations: JobState['rawRecommendations'] | null = null;
-let inMemoryCandidateUsers: Record<string, string[]> | null = null;
-
-/** Load large fields from job into module-level memory, clearing them from the job object. */
-function hydrateInMemoryCache(job: JobState): void {
-  inMemoryRawRecommendations = job.rawRecommendations;
-  inMemoryCandidateUsers = job.candidateUsers;
-  // Clear from job so progress-only saves are small
-  job.rawRecommendations = {};
-  job.candidateUsers = {};
-}
-
-/** Write in-memory data back into the job state for a full Redis save. */
-function syncToJobState(job: JobState): void {
-  if (inMemoryRawRecommendations) job.rawRecommendations = inMemoryRawRecommendations;
-  if (inMemoryCandidateUsers) job.candidateUsers = inMemoryCandidateUsers;
-}
-
-/** Full save: sync in-memory data back into job and save to Redis. */
-async function fullSave(job: JobState): Promise<void> {
-  syncToJobState(job);
-  await saveJob(job);
-}
-
 function smartUserFilter(
   candidateUsers: Record<string, string[]>,
   seedCount: number,
@@ -226,6 +198,10 @@ async function scoreByRarity(
   return { scored, complete: true };
 }
 
+/**
+ * Run a job until it finishes or reaches the time limit. Every exit saves a
+ * checkpoint, so callers only need to report the returned state.
+ */
 export async function processJob(
   job: JobState,
   discogs: DiscogsClient,
@@ -237,9 +213,6 @@ export async function processJob(
 
   // Stop Discogs rate-limit/retry waits at the same point, so they can't push us past maxDuration
   discogs.setDeadline(startTime + TIME_LIMIT);
-
-  // Hydrate in-memory cache from job state (loaded from Redis)
-  hydrateInMemoryCache(job);
 
   try {
     // Phase 1: Candidate Harvesting
@@ -254,7 +227,7 @@ export async function processJob(
 
       for (const seedId of unprocessedSeeds) {
         if (shouldYield()) {
-          await fullSave(job);
+          await saveJob(job);
           return job;
         }
 
@@ -265,19 +238,19 @@ export async function processJob(
         // Get contributors + marketplace sellers for this release
         const users = await discogs.harvestUsersForRelease(seedId, shouldYield);
         if (shouldYield()) {
-          await fullSave(job);
+          await saveJob(job);
           return job;
         }
 
         console.log(`[Harvest] Release ${seedId}: found ${users.length} users (via master expansion)`);
 
-        // Add each user to the in-memory candidate map
+        // Add each user to the candidate map
         for (const username of users) {
-          if (!inMemoryCandidateUsers![username]) {
-            inMemoryCandidateUsers![username] = [];
+          if (!job.candidateUsers[username]) {
+            job.candidateUsers[username] = [];
           }
-          if (!inMemoryCandidateUsers![username].includes(String(seedId))) {
-            inMemoryCandidateUsers![username].push(String(seedId));
+          if (!job.candidateUsers[username].includes(String(seedId))) {
+            job.candidateUsers[username].push(String(seedId));
           }
         }
 
@@ -285,24 +258,24 @@ export async function processJob(
         await saveJobProgress(job);
       }
 
-      // All seeds processed — full save with candidateUsers for phase transition
-      await fullSave(job);
+      // All seeds processed: checkpoint before moving on to analysis
+      await saveJob(job);
 
       // Filter candidates by minSharedSeeds
-      console.log(`[Filter] ${Object.keys(inMemoryCandidateUsers!).length} total unique users found`);
+      console.log(`[Filter] ${Object.keys(job.candidateUsers).length} total unique users found`);
 
       let qualifiedUsers: string[];
 
       if (job.config.smart) {
         const { filteredUsers, chosenMinSharedSeeds } = smartUserFilter(
-          inMemoryCandidateUsers!,
+          job.candidateUsers,
           job.seeds.length,
         );
         job.chosenMinSharedSeeds = chosenMinSharedSeeds;
         qualifiedUsers = filteredUsers;
-        console.log(`[Smart] User filter: chose minSharedSeeds=${chosenMinSharedSeeds} (gives ${filteredUsers.length} users out of ${Object.keys(inMemoryCandidateUsers!).length} candidates)`);
+        console.log(`[Smart] User filter: chose minSharedSeeds=${chosenMinSharedSeeds} (gives ${filteredUsers.length} users out of ${Object.keys(job.candidateUsers).length} candidates)`);
       } else {
-        qualifiedUsers = Object.entries(inMemoryCandidateUsers!)
+        qualifiedUsers = Object.entries(job.candidateUsers)
           .filter(([, seeds]) => seeds.length >= job.config.minSharedSeeds)
           .map(([username]) => username);
         console.log(`[Filter] ${qualifiedUsers.length} users with >= ${job.config.minSharedSeeds} shared seeds`);
@@ -332,7 +305,7 @@ export async function processJob(
 
       while (job.pendingUsers.length > 0) {
         if (shouldYield()) {
-          await fullSave(job);
+          await saveJob(job);
           return job;
         }
 
@@ -344,14 +317,14 @@ export async function processJob(
           // Fetch collection
           const collection = await discogs.getUserCollection(username, shouldYield);
           if (shouldYield()) {
-            await fullSave(job);
+            await saveJob(job);
             return job;
           }
 
           // Fetch wantlist
           const wantlist = await discogs.getUserWantlist(username, shouldYield);
           if (shouldYield()) {
-            await fullSave(job);
+            await saveJob(job);
             return job;
           }
 
@@ -362,22 +335,26 @@ export async function processJob(
           ]);
 
           // Weight by seed overlap: taste twins (many shared seeds) contribute more
-          const seedOverlap = inMemoryCandidateUsers![username]?.length || 1;
+          const sharedSeeds = job.candidateUsers[username];
+          if (!sharedSeeds) {
+            console.warn(`[Analyze] User ${username} is missing from candidateUsers; counting their seed overlap as 1`);
+          }
+          const seedOverlap = sharedSeeds?.length || 1;
           console.log(`[Analyze] User ${username}: seed overlap = ${seedOverlap}, contributing weight ${seedOverlap} to their ${allReleases.size} records`);
 
           for (const releaseId of allReleases) {
             if (seedSet.has(releaseId)) continue;
             if (excludeSet.has(releaseId)) { excludedCount++; continue; }
 
-            if (!inMemoryRawRecommendations![releaseId]) {
-              inMemoryRawRecommendations![releaseId] = {
+            if (!job.rawRecommendations[releaseId]) {
+              job.rawRecommendations[releaseId] = {
                 weightedSupport: 0,
                 bestCollectorOverlap: 0,
                 tasteTwinSupport: 0,
               };
             }
 
-            const rec = inMemoryRawRecommendations![releaseId];
+            const rec = job.rawRecommendations[releaseId];
             rec.weightedSupport += seedOverlap;
             rec.bestCollectorOverlap = Math.max(rec.bestCollectorOverlap, seedOverlap);
 
@@ -398,14 +375,14 @@ export async function processJob(
       if (excludedCount > 0) {
         console.log(`[Phase 2] Skipped ${excludedCount} excluded releases across ${job.processedUsers.length} collectors`);
       }
-      console.log(`[Analyze] ${Object.keys(inMemoryRawRecommendations!).length} unique releases found across ${job.processedUsers.length} users (weighted by seed overlap)`);
+      console.log(`[Analyze] ${Object.keys(job.rawRecommendations).length} unique releases found across ${job.processedUsers.length} users (weighted by seed overlap)`);
 
       // Clear candidateUsers — no longer needed after Phase 2
-      inMemoryCandidateUsers = {};
+      job.candidateUsers = {};
       job.status = 'filtering';
 
-      // Full save with rawRecommendations (but without candidateUsers) at phase transition
-      await fullSave(job);
+      // Checkpoint with rawRecommendations (but without candidateUsers) at phase transition
+      await saveJob(job);
     }
 
     // Phase 3: Scoring & Filtering
@@ -413,17 +390,9 @@ export async function processJob(
       job.progress.phase = 'Scoring recommendations...';
       job.progress.currentStep = 0;
 
-      // Taste-twin pre-filter — use in-memory data, fall back to job state for continuations
-      const rawRecs = Object.keys(inMemoryRawRecommendations!).length > 0
-        ? inMemoryRawRecommendations!
-        : job.rawRecommendations;
-      const candUsers = Object.keys(inMemoryCandidateUsers || {}).length > 0
-        ? inMemoryCandidateUsers!
-        : job.candidateUsers;
-
       const { preFiltered, tasteTwinThreshold } = tasteTwinPreFilter(
-        rawRecs,
-        candUsers,
+        job.rawRecommendations,
+        job.candidateUsers,
       );
       job.chosenTasteTwinThreshold = tasteTwinThreshold;
 
@@ -435,7 +404,7 @@ export async function processJob(
       );
 
       if (!complete) {
-        await fullSave(job);
+        await saveJob(job);
         return job;
       }
 
@@ -464,7 +433,7 @@ export async function processJob(
         supportCount: r.supportCount,
         discoveryScore: r.discoveryScore,
         globalOwners: r.globalOwners,
-        bestCollectorOverlap: rawRecs[String(r.releaseId)]?.bestCollectorOverlap,
+        bestCollectorOverlap: job.rawRecommendations[String(r.releaseId)]?.bestCollectorOverlap,
         rank: index + 1,
         title: r.title,
         artist: r.artist,
@@ -493,7 +462,8 @@ export async function processJob(
     job.error = 'An error occurred while processing your request. Please try again.';
   }
 
-  // Sync in-memory data back to job state before returning to caller
-  syncToJobState(job);
+  // Checkpoint the finished (or failed) job. A finished job's working data is dropped
+  // here, so this save is small even if the failure was a checkpoint that was too big.
+  await saveJob(job);
   return job;
 }
