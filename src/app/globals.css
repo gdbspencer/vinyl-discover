@@ -1,8 +1,31 @@
 @import "tailwindcss";
 
+@theme {
+  --color-ground: #0c0c0b;
+  --color-surface: #161614;
+  --color-line: #262623;
+  --color-line-strong: #3a3a35;
+  --color-ink: #f1efea;
+  --color-muted: #a3a09a;
+  --color-subtle: #8c8982;
+  --color-accent: #d7ff3a;
+  --color-amber: #ffb547;
+  --color-danger: #ff7b6b;
+}
+
 @theme inline {
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --font-sans: var(--font-space-grotesk);
+  --font-mono: var(--font-jetbrains-mono);
+}
+
+::selection {
+  background: var(--color-accent);
+  color: var(--color-ground);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
 }
 
 @keyframes shimmer {
@@ -11,7 +34,12 @@
 }
 
 .animate-shimmer {
-  background: linear-gradient(90deg, transparent 0%, rgba(139, 92, 246, 0.15) 50%, transparent 100%);
+  background: linear-gradient(90deg, transparent 0%, rgba(215, 255, 58, 0.3) 50%, transparent 100%);
   background-size: 200% 100%;
   animation: shimmer 2s ease-in-out infinite;
+}
+
+@keyframes fadeScaleIn {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
 }

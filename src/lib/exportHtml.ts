@@ -25,26 +25,26 @@ export function generateResultsHtml(
   const cards = results
     .map((r) => {
       const title = escapeHtml(r.title || `Release ${r.releaseId}`);
-      const artist = escapeHtml(r.artist || 'Unknown Artist');
-      const heart = heartedIds.has(r.releaseId) ? '<span class="heart">&#9829;</span>' : '';
+      const artist = r.artist ? escapeHtml(r.artist) : '';
+      const heart = heartedIds.has(r.releaseId) ? '<span class="heart" title="Favourite">&#9829;</span>' : '';
+      const owners = r.globalOwners ? `${r.globalOwners.toLocaleString('en-GB')} owners` : '';
+      const details = [r.year ? String(r.year) : '', owners].filter(Boolean).join(' · ');
+      const styles = escapeHtml(((r.styles?.length ? r.styles : r.genres) || []).slice(0, 3).join(' · '));
       const badges: string[] = [];
-      if ((r.bestCollectorOverlap ?? 0) >= 5) badges.push('<span class="badge-twin">Taste twin pick</span>');
-      else if ((r.bestCollectorOverlap ?? 0) >= 3) badges.push('<span class="badge-match">Strong match</span>');
-      if ((r.globalOwners ?? Infinity) <= 50) badges.push('<span class="badge-rare">Rare find</span>');
-      const tags = (r.genres || []).map((g) => `<span class="tag">${escapeHtml(g)}</span>`).join('');
+      if ((r.bestCollectorOverlap ?? 0) >= 5) badges.push('<span class="badge badge-twin">Taste twin pick</span>');
+      else if ((r.bestCollectorOverlap ?? 0) >= 3) badges.push('<span class="badge badge-match">Strong match</span>');
+      if (r.globalOwners != null && r.globalOwners > 0 && r.globalOwners <= 50) {
+        badges.push('<span class="badge badge-rare">Rare find</span>');
+      }
 
-      return `<div class="card">
-      <a href="https://www.discogs.com/release/${r.releaseId}" target="_blank" rel="noopener">
-        ${r.thumbUrl ? `<img src="${escapeHtml(r.thumbUrl)}" alt="${title}" loading="lazy">` : ''}
-        <div class="card-body">
-          <div class="title">${heart}${title}</div>
-          <div class="artist">${artist}</div>
-          <div class="year">${r.year || ''}</div>
-          <div class="tags">${badges.join('')}${tags}</div>
-          <div class="meta">${r.globalOwners ?? 0} owners on Discogs</div>
-        </div>
-      </a>
-    </div>`;
+      return `<a class="card" href="https://www.discogs.com/release/${r.releaseId}" target="_blank" rel="noopener">
+      <div class="cover">${r.thumbUrl ? `<img src="${escapeHtml(r.thumbUrl)}" alt="" loading="lazy">` : ''}${heart}</div>
+      <div class="artist">${artist || title}</div>
+      ${artist ? `<div class="title">${title}</div>` : ''}
+      ${details ? `<div class="mono">${details}</div>` : ''}
+      ${styles ? `<div class="mono">${styles}</div>` : ''}
+      ${badges.length ? `<div class="badges">${badges.join('')}</div>` : ''}
+    </a>`;
     })
     .join('\n    ');
 
@@ -52,46 +52,56 @@ export function generateResultsHtml(
     .map((id) => `<a href="https://www.discogs.com/release/${id}" target="_blank" rel="noopener">${id}</a>`)
     .join(', ');
 
+  const summary = [
+    `Saved ${dateStr}`,
+    stats.collectors > 0 ? `from ${stats.collectors} collectors` : '',
+    stats.tasteTwinThreshold != null && stats.tasteTwinThreshold > 1
+      ? `taste twins share ${stats.tasteTwinThreshold}+ of your records`
+      : '',
+    `round ${round}`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Vinyl Discover — Recommendations</title>
+  <title>Vinyl Discover — ${results.length} records to dig through</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap">
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { background: #09090b; color: #fafafa; font-family: system-ui, sans-serif; padding: 2rem; }
-    .header { max-width: 1200px; margin: 0 auto 2rem; }
-    .header h1 { font-size: 1.5rem; font-weight: 600; margin-bottom: 0.5rem; }
-    .header p { color: #a1a1aa; font-size: 0.875rem; }
-    .grid { max-width: 1200px; margin: 0 auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 1rem; }
-    .card { background: #18181b; border: 1px solid #27272a; border-radius: 0.5rem; overflow: hidden; }
-    .card:hover { border-color: #3f3f46; }
-    .card a { text-decoration: none; color: inherit; }
-    .card img { width: 100%; aspect-ratio: 1; object-fit: cover; }
-    .card-body { padding: 0.75rem; }
-    .title { font-weight: 600; font-size: 0.875rem; margin-bottom: 0.25rem; }
-    .artist { color: #a1a1aa; font-size: 0.8rem; }
-    .year { color: #71717a; font-size: 0.8rem; }
-    .tags { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-top: 0.5rem; }
-    .tag { background: #27272a; color: #d4d4d8; padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.7rem; }
-    .badge-rare { background: #451a03; color: #fbbf24; padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.7rem; }
-    .badge-twin { background: #2e1065; color: #a78bfa; padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.7rem; }
-    .badge-match { background: #022c22; color: #34d399; padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.7rem; }
-    .heart { color: #ef4444; margin-right: 0.25rem; }
-    .meta { color: #71717a; font-size: 0.7rem; margin-top: 0.5rem; }
-    .seeds { color: #71717a; font-size: 0.75rem; margin-top: 1rem; }
-    .seeds a { color: #a78bfa; }
+    body { background: #0c0c0b; color: #f1efea; font-family: 'Space Grotesk', system-ui, sans-serif; padding: 40px 24px; }
+    a { color: inherit; }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; color: #8c8982; }
+    header { max-width: 1280px; margin: 0 auto 40px; display: grid; gap: 10px; }
+    .brand { font-size: 16px; font-weight: 700; margin-bottom: 16px; }
+    h1 { font-size: 40px; line-height: 1.05; letter-spacing: -0.03em; }
+    .seeds a { color: #d7ff3a; }
+    .grid { max-width: 1280px; margin: 0 auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 32px 20px; }
+    .card { display: flex; flex-direction: column; gap: 4px; min-width: 0; text-decoration: none; }
+    .card .mono, .artist, .title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .cover { position: relative; aspect-ratio: 1; margin-bottom: 6px; overflow: hidden; border-radius: 6px; background: #161614; }
+    .cover img { display: block; width: 100%; height: 100%; object-fit: cover; }
+    .heart { position: absolute; top: 8px; right: 8px; padding: 5px 7px; border-radius: 999px; background: rgba(12, 12, 11, 0.72); color: #d7ff3a; font-size: 16px; line-height: 1; }
+    .artist { font-size: 15px; font-weight: 700; }
+    .card:hover .artist { text-decoration: underline; }
+    .title { font-size: 14px; color: #a3a09a; }
+    .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+    .badge { padding: 2px 7px; border: 1px solid; border-radius: 999px; font-size: 11px; font-weight: 700; }
+    .badge-twin { background: #d7ff3a; border-color: #d7ff3a; color: #0c0c0b; }
+    .badge-match { border-color: #d7ff3a; color: #d7ff3a; }
+    .badge-rare { border-color: #ffb547; color: #ffb547; }
   </style>
 </head>
 <body>
-  <div class="header">
-    <h1>Vinyl Discover — Your Recommendations</h1>
-    <p>Generated on ${dateStr} · ${results.length} recommendations from ${stats.collectors} collectors · Round ${round}</p>
-    <div class="seeds">
-      <p>Seeds: ${seedLinks}</p>
-    </div>
-  </div>
+  <header>
+    <div class="brand">Vinyl Discover</div>
+    <h1>${results.length} records to dig through</h1>
+    <p class="mono">${summary}</p>
+    <p class="mono seeds">Seeds: ${seedLinks}</p>
+  </header>
   <div class="grid">
     ${cards}
   </div>

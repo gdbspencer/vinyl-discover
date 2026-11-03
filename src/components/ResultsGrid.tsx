@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useCallback } from 'react';
+import { Download, Heart } from 'lucide-react';
 import { Recommendation } from '@/lib/types';
 import { generateResultsHtml } from '@/lib/exportHtml';
 import ResultCard from './ResultCard';
@@ -8,7 +9,6 @@ import ResultCard from './ResultCard';
 interface ResultsGridProps {
   results: Recommendation[];
   totalCollectors: number;
-  chosenMinSharedSeeds?: number;
   chosenTasteTwinThreshold?: number;
   heartedIds: Set<number>;
   onToggleHeart: (releaseId: number) => void;
@@ -21,10 +21,20 @@ interface ResultsGridProps {
 
 type SortKey = 'discovery' | 'support' | 'year' | 'artist';
 
+const sortOptions: { key: SortKey; label: string }[] = [
+  { key: 'discovery', label: 'Discovery' },
+  { key: 'support', label: 'Collectors' },
+  { key: 'year', label: 'Year' },
+  { key: 'artist', label: 'Artist' },
+];
+
+function plural(count: number, word: string): string {
+  return `${count} ${word}${count !== 1 ? 's' : ''}`;
+}
+
 export default function ResultsGrid({
   results,
   totalCollectors,
-  chosenMinSharedSeeds,
   chosenTasteTwinThreshold,
   heartedIds,
   onToggleHeart,
@@ -70,81 +80,80 @@ export default function ResultsGrid({
     }
   });
 
+  let summary: string;
+  if (round > 1) {
+    summary = `Round ${round}, based on ${plural(originalSeedCount, 'seed record')} and ${plural(heartedCount, 'favourite')}.`;
+  } else {
+    const ranked = hasDiscoveryScores ? 'ranked by discovery score' : 'ranked by how many collectors own them';
+    summary = totalCollectors > 0 ? `From ${plural(totalCollectors, 'collector')}, ${ranked}.` : `${ranked[0].toUpperCase()}${ranked.slice(1)}.`;
+    if (chosenTasteTwinThreshold != null && chosenTasteTwinThreshold > 1) {
+      summary += ` Taste twins share ${chosenTasteTwinThreshold}+ of your records.`;
+    }
+  }
+
   return (
-    <div className="space-y-4">
-      {/* Round indicator (round 2+) */}
-      {round > 1 && (
-        <p className="text-sm text-zinc-500">
-          Round {round} — {heartedCount} favourite{heartedCount !== 1 ? 's' : ''} selected
-        </p>
-      )}
-
-      {/* Generate More button */}
-      {onGenerateMore && (
-        <div className="sticky top-0 z-10 bg-zinc-950/90 backdrop-blur-sm py-2">
-          <button
-            onClick={onGenerateMore}
-            disabled={heartedCount === 0 || isGenerating}
-            className={`rounded-md px-4 py-2 text-sm font-medium transition-colors ${
-              heartedCount > 0 && !isGenerating
-                ? 'bg-violet-600 hover:bg-violet-500 text-white'
-                : 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
-            }`}
-            title={heartedCount === 0 ? 'Heart some recommendations first' : undefined}
-          >
-            {isGenerating
-              ? 'Generating...'
-              : heartedCount > 0
-                ? `Generate More from ${heartedCount} Favourite${heartedCount !== 1 ? 's' : ''}`
-                : 'Heart some recommendations to generate more'}
-          </button>
+    <section aria-labelledby="results-heading" className="flex flex-col gap-6">
+      <div className="flex flex-wrap items-end justify-between gap-5 pt-4">
+        <div className="flex min-w-0 flex-col gap-2">
+          <h1 id="results-heading" className="text-[32px] font-bold leading-[1.05] tracking-[-0.03em] sm:text-[44px]">
+            {plural(results.length, 'record')} to dig through
+          </h1>
+          <p className="text-[15px] leading-normal text-muted">{summary}</p>
         </div>
-      )}
-
-      <div className="flex items-center justify-between">
-        <p className="text-sm text-zinc-400">
-          {round > 1 ? (
-            <>
-              {results.length} new recommendation{results.length !== 1 ? 's' : ''} (round {round}) — based on {originalSeedCount} seed{originalSeedCount !== 1 ? 's' : ''} + {heartedCount} favourite{heartedCount !== 1 ? 's' : ''}
-            </>
-          ) : (
-            <>
-              {results.length} recommendation{results.length !== 1 ? 's' : ''} from {totalCollectors} collector{totalCollectors !== 1 ? 's' : ''}{hasDiscoveryScores ? ', ranked by discovery score' : ''}
-              {chosenTasteTwinThreshold != null && (
-                <span className="text-zinc-500 text-sm">
-                  {' '}(taste twin threshold: {chosenTasteTwinThreshold} shared seed{chosenTasteTwinThreshold !== 1 ? 's' : ''})
-                </span>
-              )}
-            </>
-          )}
-        </p>
-        <div className="flex items-center gap-2">
-          <div className="flex gap-1">
-            {(['discovery', 'support', 'year', 'artist'] as SortKey[]).map((key) => (
+        <div className="flex flex-wrap items-center gap-3">
+          <div role="group" aria-label="Sort by" className="flex flex-wrap gap-1 rounded-full border border-line bg-surface p-1">
+            {sortOptions.map(({ key, label }) => (
               <button
                 key={key}
+                type="button"
                 onClick={() => setSortBy(key)}
-                className={`rounded px-2 py-1 text-xs font-medium transition-colors ${
-                  sortBy === key
-                    ? 'bg-violet-600 text-white'
-                    : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                aria-pressed={sortBy === key}
+                className={`min-h-9 rounded-full px-3.5 text-sm transition-colors ${
+                  sortBy === key ? 'bg-accent font-bold text-ground' : 'font-medium text-muted hover:text-ink'
                 }`}
               >
-                {key.charAt(0).toUpperCase() + key.slice(1)}
+                {label}
               </button>
             ))}
           </div>
           <button
+            type="button"
             onClick={downloadResults}
-            className="flex items-center gap-1.5 rounded-md bg-zinc-800 px-3 py-1.5 text-sm font-medium text-zinc-300 hover:bg-zinc-700"
+            className="inline-flex min-h-11 items-center gap-2 rounded-full border border-line-strong px-4 text-sm font-medium transition-colors hover:border-muted"
           >
-            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-4 h-4"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
-            Save Results
+            <Download className="h-4 w-4" aria-hidden="true" />
+            Save list
           </button>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+      {onGenerateMore && (
+        <div
+          className={`sticky top-4 z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-ground py-2 pl-4 pr-2 ${
+            heartedCount > 0 ? 'border-accent' : 'border-line'
+          }`}
+        >
+          <span className="flex items-center gap-2.5 text-[15px]">
+            <Heart
+              className={`h-[18px] w-[18px] ${heartedCount > 0 ? 'fill-accent text-accent' : 'text-subtle'}`}
+              aria-hidden="true"
+            />
+            {heartedCount > 0
+              ? `${plural(heartedCount, 'favourite')} — find more records like them`
+              : 'Heart the records you like to find more like them'}
+          </span>
+          <button
+            type="button"
+            onClick={onGenerateMore}
+            disabled={heartedCount === 0 || isGenerating}
+            className="min-h-11 rounded-lg bg-accent px-5 text-[15px] font-bold text-ground transition-opacity enabled:hover:opacity-90 disabled:cursor-not-allowed disabled:bg-line disabled:text-subtle"
+          >
+            Dig deeper
+          </button>
+        </div>
+      )}
+
+      <div className="grid grid-cols-2 gap-x-4 gap-y-8 pt-2 sm:grid-cols-[repeat(auto-fill,minmax(168px,1fr))] sm:gap-x-5">
         {sorted.map((rec) => (
           <ResultCard
             key={rec.releaseId}
@@ -156,6 +165,6 @@ export default function ResultsGrid({
           />
         ))}
       </div>
-    </div>
+    </section>
   );
 }

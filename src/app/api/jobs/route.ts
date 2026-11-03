@@ -15,7 +15,7 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { seeds, config, excludeReleaseIds } = body;
+    const { seeds, excludeReleaseIds } = body;
 
     // Validate seeds
     if (!Array.isArray(seeds) || seeds.length === 0 || seeds.length > 50) {
@@ -50,11 +50,6 @@ export async function POST(req: NextRequest) {
       id: jobId,
       status: 'pending',
       seeds: validSeeds,
-      config: {
-        smart: config?.smart ?? false,
-        minSharedSeeds: config?.smart ? 1 : (config?.minSharedSeeds ?? 1),
-        resultLimit: Math.min(config?.resultLimit ?? 650, 650),
-      },
       progress: {
         phase: 'Starting...',
         currentStep: 0,

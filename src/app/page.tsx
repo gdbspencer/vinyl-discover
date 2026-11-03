@@ -1,8 +1,9 @@
 'use client';
 
 import { useState, useCallback, useRef, useEffect } from 'react';
+import { Disc } from 'lucide-react';
 import SeedInput from '@/components/SeedInput';
-import ParameterControls from '@/components/ParameterControls';
+import SeedSummary from '@/components/SeedSummary';
 import ProgressTracker from '@/components/ProgressTracker';
 import ResultsGrid from '@/components/ResultsGrid';
 import HowItWorks from '@/components/HowItWorks';
@@ -16,6 +17,8 @@ interface SavedSession {
   round: number;
   heartedIds: number[];
   seenReleaseIds: number[];
+  totalCollectors?: number;
+  tasteTwinThreshold?: number;
   savedAt: number;
 }
 
@@ -26,11 +29,12 @@ function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function plural(count: number, word: string): string {
+  return `${count} ${word}${count !== 1 ? 's' : ''}`;
+}
+
 export default function Home() {
   const [appState, setAppState] = useState<AppState>('idle');
-  const [smart, setSmart] = useState(true);
-  const [minSharedSeeds, setMinSharedSeeds] = useState(1);
-  const [chosenMinSharedSeeds, setChosenMinSharedSeeds] = useState<number | undefined>();
   const [chosenTasteTwinThreshold, setChosenTasteTwinThreshold] = useState<number | undefined>();
   const [progress, setProgress] = useState<JobProgress>({
     phase: '',
@@ -47,6 +51,7 @@ export default function Home() {
   const [totalCollectors, setTotalCollectors] = useState(0);
   const [jobStatus, setJobStatus] = useState<JobState['status']>('pending');
   const [error, setError] = useState('');
+  const [editingSeeds, setEditingSeeds] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const isContinueRunning = useRef(false);
 
@@ -80,6 +85,8 @@ export default function Home() {
       setRound(session.round);
       setHeartedIds(new Set(session.heartedIds));
       setSeenReleaseIds(new Set(session.seenReleaseIds));
+      setTotalCollectors(session.totalCollectors ?? 0);
+      setChosenTasteTwinThreshold(session.tasteTwinThreshold);
       setRestoredDate(
         new Date(session.savedAt).toLocaleDateString('en-GB', {
           day: 'numeric',
@@ -102,6 +109,8 @@ export default function Home() {
       round,
       heartedIds: [...heartedIds],
       seenReleaseIds: [...seenReleaseIds],
+      totalCollectors,
+      tasteTwinThreshold: chosenTasteTwinThreshold,
       savedAt: Date.now(),
     };
     try {
@@ -109,7 +118,7 @@ export default function Home() {
     } catch {
       // localStorage full or unavailable — silently fail
     }
-  }, [results, heartedIds, originalSeeds, round, seenReleaseIds]);
+  }, [results, heartedIds, originalSeeds, round, seenReleaseIds, totalCollectors, chosenTasteTwinThreshold]);
 
   const clearSession = useCallback(() => {
     localStorage.removeItem(STORAGE_KEY);
@@ -121,6 +130,14 @@ export default function Home() {
     setRound(1);
     setAppState('idle');
   }, []);
+
+  // Cancel any search in progress and go back to the start screen
+  const startNewSearch = useCallback(() => {
+    abortRef.current?.abort();
+    setEditingSeeds(false);
+    setError('');
+    clearSession();
+  }, [clearSession]);
 
   const toggleHeart = useCallback((releaseId: number) => {
     setHeartedIds((prev) => {
@@ -146,7 +163,6 @@ export default function Home() {
     setResults([]);
     setJobStatus('pending');
     setStats({ totalCandidateUsers: 0, processedUsers: 0, totalRecommendations: 0 });
-    setChosenMinSharedSeeds(undefined);
     setChosenTasteTwinThreshold(undefined);
     isContinueRunning.current = false;
 
@@ -155,13 +171,7 @@ export default function Home() {
       const createRes = await fetch('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          seeds,
-          config: smart
-            ? { smart: true, resultLimit: 650 }
-            : { smart: false, minSharedSeeds, resultLimit: 100 },
-          excludeReleaseIds,
-        }),
+        body: JSON.stringify({ seeds, excludeReleaseIds }),
         signal,
       });
 
@@ -184,8 +194,7 @@ export default function Home() {
 
         if (status.status === 'complete') {
           setProgress(status.progress);
-          setTotalCollectors(status.progress.totalSteps);
-          setChosenMinSharedSeeds(status.chosenMinSharedSeeds);
+          setTotalCollectors(status.stats.processedUsers);
           setChosenTasteTwinThreshold(status.chosenTasteTwinThreshold);
 
           // Brief pause so user sees completion state
@@ -256,11 +265,12 @@ export default function Home() {
       setError(err instanceof Error ? err.message : 'Something went wrong');
       setAppState('error');
     }
-  }, [smart, minSharedSeeds]);
+  }, []);
 
   const handleInitialSubmit = useCallback((seeds: number[]) => {
     localStorage.removeItem(STORAGE_KEY);
     setShowRestoreBanner(false);
+    setEditingSeeds(false);
     setOriginalSeeds(seeds);
     setHeartedIds(new Set());
     setSeenReleaseIds(new Set());
@@ -277,116 +287,134 @@ export default function Home() {
   }, [originalSeeds, heartedIds, seenReleaseIds, runJob]);
 
   const isProcessing = appState === 'submitting' || appState === 'processing' || appState === 'completing';
-  const showProgress = isProcessing;
+  const showStart = appState === 'idle';
   const showResults = results.length > 0 && !isProcessing;
 
   // Map appState to the status string ProgressTracker expects (must be the job status enum, not phase text)
   const progressStatus = appState === 'submitting' ? 'pending' : jobStatus;
 
   return (
-    <div className="mx-auto max-w-5xl px-4 py-12">
-      <header className="mb-12">
-        <h1 className="text-2xl font-semibold text-zinc-50">Vinyl Discover</h1>
-        <p className="mt-1 text-sm text-zinc-500">
-          Find new records based on what collectors with similar taste own.
-        </p>
+    <div className="min-h-screen">
+      <header className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-6 sm:px-10 sm:py-7">
+        <div className="flex items-center gap-3">
+          <Disc className="h-7 w-7" aria-hidden="true" />
+          <span className="text-lg font-bold tracking-[-0.01em]">Vinyl Discover</span>
+        </div>
+        {!showStart && (
+          <button
+            type="button"
+            onClick={startNewSearch}
+            className="min-h-11 rounded-full border border-line-strong px-5 text-[15px] font-medium transition-colors hover:border-muted"
+          >
+            New search
+          </button>
+        )}
       </header>
 
-      <div className="space-y-8">
-        {/* Input section */}
-        <section className="grid gap-6 md:grid-cols-2">
-          <SeedInput onSubmit={handleInitialSubmit} disabled={isProcessing || appState === 'enriching'} />
-          <ParameterControls
-            smart={smart}
-            onSmartChange={setSmart}
-            minSharedSeeds={minSharedSeeds}
-            onMinSharedSeedsChange={setMinSharedSeeds}
-            disabled={isProcessing || appState === 'enriching'}
-          />
-        </section>
+      <main className="mx-auto max-w-7xl px-5 pb-24 sm:px-10">
+        {showStart ? (
+          <div className="flex flex-wrap items-start gap-14 pt-2 sm:pt-8">
+            <section className="flex min-w-0 flex-[999_1_560px] flex-col gap-7">
+              <h1 className="max-w-[820px] text-[40px] font-bold leading-[1.02] tracking-[-0.035em] sm:text-[56px] lg:text-[64px]">
+                Dig through the crates of collectors who share your taste.
+              </h1>
+              <p className="max-w-[600px] text-lg leading-relaxed text-muted">
+                Paste the records you love. We find the Discogs collectors who own them too, then bring the rare
+                records in their collections to the top.
+              </p>
+              <SeedInput onSubmit={handleInitialSubmit} />
+            </section>
+            <HowItWorks />
+          </div>
+        ) : (
+          <div className="flex flex-col gap-6">
+            {editingSeeds ? (
+              <SeedInput
+                initialSeeds={originalSeeds}
+                onSubmit={handleInitialSubmit}
+                onCancel={() => setEditingSeeds(false)}
+              />
+            ) : (
+              <SeedSummary seeds={originalSeeds} onEdit={() => setEditingSeeds(true)} />
+            )}
 
-        {/* How it works — visible only on idle */}
-        {appState === 'idle' && <HowItWorks />}
+            {/* Restore banner */}
+            {showRestoreBanner && showResults && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm">
+                <p className="text-muted">
+                  Restored your session from {restoredDate}: {plural(results.length, 'recommendation')},{' '}
+                  {plural(heartedIds.size, 'favourite')}
+                </p>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowRestoreBanner(false)}
+                    className="min-h-10 rounded-lg border border-line-strong px-3.5 font-medium transition-colors hover:border-muted"
+                  >
+                    Continue
+                  </button>
+                  <button
+                    type="button"
+                    onClick={startNewSearch}
+                    className="min-h-10 rounded-lg px-3.5 font-medium text-muted transition-colors hover:text-ink"
+                  >
+                    Start fresh
+                  </button>
+                </div>
+              </div>
+            )}
 
-        {/* Progress */}
-        {showProgress && (
-          <ProgressTracker
-            progress={progress}
-            status={appState === 'completing' ? 'complete' : progressStatus}
-            stats={stats}
-          />
-        )}
+            {/* Progress */}
+            {isProcessing && (
+              <ProgressTracker
+                progress={progress}
+                status={appState === 'completing' ? 'complete' : progressStatus}
+                stats={stats}
+              />
+            )}
 
-        {/* Enrichment banner */}
-        {appState === 'enriching' && (
-          <p className="py-2 text-center text-xs text-zinc-500">
-            Loading artwork and details...
-          </p>
-        )}
+            {/* Enrichment note */}
+            {appState === 'enriching' && (
+              <p className="font-mono text-xs text-subtle">Loading artwork and details…</p>
+            )}
 
-        {/* Error */}
-        {appState === 'error' && (
-          <div className="rounded-lg border border-red-900 bg-red-950/50 p-4 text-sm text-red-400">
-            {error}
+            {/* Error */}
+            {appState === 'error' && (
+              <div role="alert" className="rounded-xl border border-danger/40 bg-danger/10 p-4 text-sm text-danger">
+                {error}
+              </div>
+            )}
+
+            {/* Exclusion size warning */}
+            {seenReleaseIds.size > 5000 && showResults && (
+              <p className="font-mono text-xs text-amber">You&apos;ve explored a lot! Results may be limited.</p>
+            )}
+
+            {/* Results */}
+            {showResults && (
+              <ResultsGrid
+                results={results}
+                totalCollectors={totalCollectors}
+                chosenTasteTwinThreshold={chosenTasteTwinThreshold}
+                heartedIds={heartedIds}
+                onToggleHeart={toggleHeart}
+                round={round}
+                originalSeedCount={originalSeeds.length}
+                onGenerateMore={generateMore}
+                isGenerating={appState === 'enriching'}
+                seeds={originalSeeds}
+              />
+            )}
+
+            {/* Empty state */}
+            {appState === 'complete' && results.length === 0 && (
+              <div className="rounded-xl border border-line bg-surface p-8 text-center text-sm text-muted">
+                No recommendations this time. Try adding more seed records, or different ones.
+              </div>
+            )}
           </div>
         )}
-
-        {/* Restore banner */}
-        {showRestoreBanner && showResults && (
-          <div className="flex items-center justify-between rounded-md border border-zinc-800 bg-zinc-900 px-4 py-3 text-sm">
-            <p className="text-zinc-300">
-              Restored your session from {restoredDate} — {results.length} recommendation{results.length !== 1 ? 's' : ''}, {heartedIds.size} favourite{heartedIds.size !== 1 ? 's' : ''}
-            </p>
-            <div className="flex gap-2">
-              <button
-                onClick={() => setShowRestoreBanner(false)}
-                className="rounded-md bg-zinc-800 px-3 py-1 text-xs font-medium text-zinc-300 hover:bg-zinc-700"
-              >
-                Continue
-              </button>
-              <button
-                onClick={clearSession}
-                className="rounded-md bg-zinc-800 px-3 py-1 text-xs font-medium text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
-              >
-                Start Fresh
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Exclusion size warning */}
-        {seenReleaseIds.size > 5000 && showResults && (
-          <p className="text-xs text-amber-400">
-            You&apos;ve explored a lot! Results may be limited.
-          </p>
-        )}
-
-        {/* Results */}
-        {showResults && (
-          <ResultsGrid
-            results={results}
-            totalCollectors={totalCollectors}
-            chosenMinSharedSeeds={chosenMinSharedSeeds}
-            chosenTasteTwinThreshold={chosenTasteTwinThreshold}
-            heartedIds={heartedIds}
-            onToggleHeart={toggleHeart}
-            round={round}
-            originalSeedCount={originalSeeds.length}
-            onGenerateMore={generateMore}
-            isGenerating={isProcessing || appState === 'enriching'}
-            seeds={originalSeeds}
-          />
-        )}
-
-        {/* Empty state */}
-        {appState === 'complete' && results.length === 0 && (
-          <div className="rounded-lg border border-zinc-800 bg-zinc-900 p-8 text-center">
-            <p className="text-sm text-zinc-400">
-              No recommendations found. Try lowering the minimum shared seeds or adding more seed records.
-            </p>
-          </div>
-        )}
-      </div>
+      </main>
     </div>
   );
 }

@@ -12,12 +12,6 @@ export interface ScoredResultEntry {
   uri?: string;
 }
 
-export interface JobConfig {
-  smart: boolean;
-  minSharedSeeds: number;
-  resultLimit: number;
-}
-
 export interface JobProgress {
   phase: string;
   currentStep: number;
@@ -29,7 +23,6 @@ export interface JobState {
   id: string;
   status: 'pending' | 'harvesting' | 'analyzing' | 'filtering' | 'complete' | 'error';
   seeds: number[];
-  config: JobConfig;
   progress: JobProgress;
   // Intermediate state for resumption
   candidateUsers: Record<string, string[]>; // username → [seedReleaseIds they share]

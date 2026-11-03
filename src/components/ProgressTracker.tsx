@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { Search, Users, Disc3 } from 'lucide-react';
 import { JobProgress, JobStats } from '@/lib/types';
 
@@ -41,48 +41,41 @@ function PhaseBar({ status, progress }: { status: string; progress: JobProgress 
   const isComplete = status === 'complete';
 
   return (
-    <div className="space-y-2">
-      <div className="flex gap-1">
+    <div className="space-y-3">
+      <div className="flex gap-1.5">
         {[0, 1, 2].map((i) => {
           const completed = isComplete || i < activePhase;
           const active = !isComplete && i === activePhase;
           const showShimmer = isPending && i === 0;
 
           return (
-            <div key={i} className="relative h-2 flex-1 overflow-hidden rounded-full bg-zinc-800">
-              {completed && (
-                <div className="h-full w-full rounded-full bg-violet-500" />
-              )}
+            <div key={i} className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-line">
+              {completed && <div className="h-full w-full rounded-full bg-accent" />}
               {active && !isPending && (
                 <div
-                  className="h-full rounded-full bg-violet-500 transition-all duration-500 ease-out"
+                  className="h-full rounded-full bg-accent transition-all duration-500 ease-out"
                   style={{ width: `${pct}%` }}
                 />
               )}
-              {showShimmer && (
-                <div className="absolute inset-0 animate-shimmer rounded-full" />
-              )}
+              {showShimmer && <div className="absolute inset-0 animate-shimmer rounded-full" />}
             </div>
           );
         })}
       </div>
-      <div className="flex gap-1">
+      <div className="flex gap-1.5">
         {phaseLabels.map((label, i) => {
           const completed = isComplete || i < activePhase;
           const active = !isComplete && i === activePhase;
 
           return (
-            <div key={label} className="flex-1 text-center">
+            <div key={label} className="flex-1">
               <span
-                className={`text-xs ${
-                  active
-                    ? 'font-medium text-violet-400'
-                    : completed
-                      ? 'text-zinc-400'
-                      : 'text-zinc-500'
+                className={`font-mono text-[11px] uppercase tracking-[0.08em] ${
+                  active ? 'font-medium text-accent' : completed ? 'text-muted' : 'text-subtle'
                 }`}
               >
-                {completed && !isComplete ? '✓ ' : ''}{label}
+                {String(i + 1).padStart(2, '0')} {label}
+                {completed && !isComplete ? ' ✓' : ''}
               </span>
             </div>
           );
@@ -93,20 +86,6 @@ function PhaseBar({ status, progress }: { status: string; progress: JobProgress 
 }
 
 function ActionText({ status, progress }: { status: string; progress: JobProgress }) {
-  const [visible, setVisible] = useState(true);
-  const prevDetail = useRef(progress.detail);
-
-  useEffect(() => {
-    if (prevDetail.current !== progress.detail) {
-      setVisible(false);
-      const timer = setTimeout(() => {
-        prevDetail.current = progress.detail;
-        setVisible(true);
-      }, 150);
-      return () => clearTimeout(timer);
-    }
-  }, [progress.detail]);
-
   const isPending = status === 'pending' || status === 'submitting';
 
   let primary: string;
@@ -135,14 +114,24 @@ function ActionText({ status, progress }: { status: string; progress: JobProgres
     secondary = progress.detail || '';
   }
 
+  // When the detail line changes, fade the old text out before showing the new one
+  const [displayed, setDisplayed] = useState(secondary);
+  const fading = displayed !== secondary;
+
+  useEffect(() => {
+    if (!fading) return;
+    const timer = setTimeout(() => setDisplayed(secondary), 150);
+    return () => clearTimeout(timer);
+  }, [fading, secondary]);
+
   return (
-    <div className="space-y-1 text-center">
-      <p className="text-lg font-medium text-zinc-100">{primary}</p>
+    <div className="space-y-1.5">
+      <p className="text-2xl font-bold tracking-[-0.02em]">{primary}</p>
       <p
-        className="text-sm text-zinc-400 transition-opacity duration-300"
-        style={{ opacity: visible ? 1 : 0 }}
+        className="font-mono text-sm text-muted transition-opacity duration-300"
+        style={{ opacity: fading ? 0 : 1 }}
       >
-        {visible ? secondary : prevDetail.current}
+        {displayed}
       </p>
     </div>
   );
@@ -156,12 +145,12 @@ interface StatPill {
 
 function LiveStats({ status, stats }: { status: string; stats: JobStats }) {
   const pills: StatPill[] = [];
-  const iconClass = 'w-3 h-3 text-zinc-500';
+  const iconClass = 'h-3.5 w-3.5 text-subtle';
 
   if (stats.totalCandidateUsers > 0) {
     pills.push({
       key: 'collectors',
-      icon: <Search className={iconClass} />,
+      icon: <Search className={iconClass} aria-hidden="true" />,
       label: `${stats.totalCandidateUsers} collectors found`,
     });
   }
@@ -169,7 +158,7 @@ function LiveStats({ status, stats }: { status: string; stats: JobStats }) {
   if (stats.processedUsers > 0 && (status === 'analyzing' || status === 'filtering' || status === 'complete')) {
     pills.push({
       key: 'analysed',
-      icon: <Users className={iconClass} />,
+      icon: <Users className={iconClass} aria-hidden="true" />,
       label: `${stats.processedUsers} collectors analysed`,
     });
   }
@@ -177,19 +166,19 @@ function LiveStats({ status, stats }: { status: string; stats: JobStats }) {
   if (stats.totalRecommendations > 0) {
     pills.push({
       key: 'records',
-      icon: <Disc3 className={iconClass} />,
-      label: `${stats.totalRecommendations} records scanned`,
+      icon: <Disc3 className={iconClass} aria-hidden="true" />,
+      label: `${stats.totalRecommendations.toLocaleString('en-GB')} records scanned`,
     });
   }
 
   if (pills.length === 0) return null;
 
   return (
-    <div className="flex flex-wrap justify-center gap-3">
+    <div className="flex flex-wrap gap-2.5">
       {pills.map((pill) => (
         <span
           key={pill.key}
-          className="flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs text-zinc-400 transition-all duration-300"
+          className="flex items-center gap-2 rounded-full border border-line bg-ground px-3 py-1.5 font-mono text-xs text-muted"
           style={{ animation: 'fadeScaleIn 300ms ease-out' }}
         >
           {pill.icon}
@@ -202,10 +191,10 @@ function LiveStats({ status, stats }: { status: string; stats: JobStats }) {
 
 export default function ProgressTracker({ progress, status, stats }: ProgressTrackerProps) {
   return (
-    <div className="space-y-6 py-8">
+    <section aria-label="Search progress" className="space-y-7 rounded-2xl border border-line bg-surface p-6 sm:p-8">
       <PhaseBar status={status} progress={progress} />
       <ActionText status={status} progress={progress} />
       <LiveStats status={status} stats={stats} />
-    </div>
+    </section>
   );
 }

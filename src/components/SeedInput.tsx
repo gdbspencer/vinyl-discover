@@ -1,21 +1,26 @@
 'use client';
 
 import { useState } from 'react';
+import { ArrowRight } from 'lucide-react';
 
-function seedCountFeedback(count: number): { text: string; color: string } | null {
+// The jobs API accepts at most this many seeds
+const MAX_SEEDS = 50;
+
+function seedCountFeedback(count: number): { text: string; dot: string } | null {
   if (count === 0) return null;
-  if (count < 10)
-    return { text: `${count} valid ID${count !== 1 ? 's' : ''} — add more for better results (20–40 is ideal)`, color: 'text-amber-400' };
-  if (count < 20)
-    return { text: `${count} valid IDs — good start, adding more will improve results`, color: 'text-zinc-400' };
-  if (count <= 40)
-    return { text: `${count} valid IDs — great, this is the sweet spot`, color: 'text-emerald-400' };
-  return { text: `${count} valid IDs — this will work but may take a while to process`, color: 'text-amber-400' };
+  const records = `${count} record${count !== 1 ? 's' : ''}`;
+  if (count > MAX_SEEDS) return { text: `${records} · the limit is ${MAX_SEEDS}`, dot: 'bg-danger' };
+  if (count < 10) return { text: `${records} · add more for better results (20–40 is ideal)`, dot: 'bg-amber' };
+  if (count < 20) return { text: `${records} · good start, adding more will improve results`, dot: 'bg-muted' };
+  if (count <= 40) return { text: `${records} · in the 20–40 sweet spot`, dot: 'bg-accent' };
+  return { text: `${records} · this works, but will take a while`, dot: 'bg-amber' };
 }
 
 interface SeedInputProps {
   onSubmit: (seeds: number[]) => void;
-  disabled: boolean;
+  disabled?: boolean;
+  initialSeeds?: number[];
+  onCancel?: () => void;
 }
 
 function extractReleaseId(line: string): number | null {
@@ -53,67 +58,64 @@ function parseSeeds(text: string): { valid: number[]; invalidLines: number[] } {
   return { valid: [...new Set(valid)], invalidLines };
 }
 
-export default function SeedInput({ onSubmit, disabled }: SeedInputProps) {
-  const [text, setText] = useState('');
+export default function SeedInput({ onSubmit, disabled = false, initialSeeds, onCancel }: SeedInputProps) {
+  const [text, setText] = useState(() => initialSeeds?.join('\n') ?? '');
   const { valid, invalidLines } = parseSeeds(text);
+  const feedback = seedCountFeedback(valid.length);
+  const canSubmit = !disabled && valid.length > 0 && valid.length <= MAX_SEEDS;
 
   return (
-    <div className="space-y-3">
-      <label className="block text-sm font-medium text-zinc-300">
-        <span className="inline-flex items-center gap-1.5">
-          Seed Records
-          <span className="relative group">
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={2}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="w-4 h-4 text-zinc-500 cursor-help"
-            >
-              <circle cx={12} cy={12} r={10} />
-              <path d="M12 16v-4" />
-              <path d="M12 8h.01" />
-            </svg>
-            <span className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-64 rounded-md border border-zinc-700 bg-zinc-800 px-3 py-2 text-sm font-normal text-zinc-300 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-              Paste 20–40 Discogs release IDs for best results. The more records you add, the better we can find collectors who share your taste. Too few and we can&apos;t find meaningful overlaps.
-              <span className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-zinc-700" />
-            </span>
-          </span>
-        </span>
-      </label>
+    <div className="flex flex-col gap-3.5 rounded-2xl border border-line bg-surface p-5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <label htmlFor="seeds" className="text-[15px] font-medium">
+          Your records
+        </label>
+        <span className="font-mono text-xs text-subtle">Discogs links or release IDs, one per line</span>
+      </div>
       <textarea
+        id="seeds"
         value={text}
         onChange={(e) => setText(e.target.value)}
         disabled={disabled}
-        rows={6}
+        rows={9}
+        spellCheck={false}
         placeholder={`446221\nhttps://www.discogs.com/release/30806-Theo-Parrish-Falling-Up\n25684291\nhttps://www.discogs.com/release/690243`}
-        className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-sm text-zinc-50 placeholder-zinc-600 focus:border-violet-500 focus:outline-none focus:ring-1 focus:ring-violet-500 disabled:opacity-50"
+        className="w-full resize-y rounded-[10px] border border-line-strong bg-ground px-4 py-3.5 font-mono text-sm leading-[1.7] text-ink placeholder:text-subtle disabled:opacity-50"
       />
-      <p className="text-xs text-zinc-500">
-        Paste Discogs URLs or release IDs — one per line
-      </p>
-      <div className="flex items-center justify-between">
-        <div className="text-xs">
-          {(() => {
-            const feedback = seedCountFeedback(valid.length);
-            return feedback ? <span className={feedback.color}>{feedback.text}</span> : null;
-          })()}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 font-mono text-[13px]">
+          {feedback && (
+            <span className="flex items-center gap-2">
+              <span className={`h-2 w-2 rounded-full ${feedback.dot}`} aria-hidden="true" />
+              {feedback.text}
+            </span>
+          )}
           {invalidLines.length > 0 && (
-            <span className="ml-2 text-red-400">
-              {invalidLines.length} invalid line{invalidLines.length !== 1 ? 's' : ''}
+            <span className="text-amber">
+              {invalidLines.length} line{invalidLines.length !== 1 ? 's' : ''} not recognised
             </span>
           )}
         </div>
-        <button
-          onClick={() => onSubmit(valid)}
-          disabled={disabled || valid.length === 0}
-          className="rounded-md bg-violet-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          Discover Records
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onCancel && (
+            <button
+              type="button"
+              onClick={onCancel}
+              className="min-h-12 rounded-full px-5 text-[15px] font-medium text-muted transition-colors hover:text-ink"
+            >
+              Cancel
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onSubmit(valid)}
+            disabled={!canSubmit}
+            className="inline-flex min-h-12 items-center gap-2.5 rounded-full bg-accent px-6 text-base font-bold text-ground transition-opacity enabled:hover:opacity-90 disabled:cursor-not-allowed disabled:bg-line disabled:text-subtle"
+          >
+            Discover records
+            <ArrowRight className="h-[18px] w-[18px]" strokeWidth={2.25} aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -2,49 +2,37 @@
 
 const steps = [
   {
-    number: 1,
-    title: 'You pick your favourites',
+    title: 'Paste records you love',
     description:
-      'Paste the Discogs release IDs of records you love. The more you add, the better we can map your taste.',
+      'Add 20–40 Discogs links or release IDs. The more you add, the better we can map your taste.',
   },
   {
-    number: 2,
     title: 'We find your taste twins',
     description:
-      'We search across every pressing and edition of your records to find collectors connected to them. The more of your records someone shares, the more we trust their taste — they become your taste twins.',
+      'We look across every pressing of your records for the collectors connected to them. The more of your records someone shares, the more we trust their taste.',
   },
   {
-    number: 3,
     title: 'Hidden gems rise to the top',
     description:
-      'We scan your taste twins\' collections and rank what they own. Records recommended by your closest matches score highest, and rare records that fewer people own are prioritised over popular releases.',
+      'We rank what those collectors own. Records from your closest matches score highest, and rare records beat ones everybody already has.',
   },
 ];
 
 export default function HowItWorks() {
   return (
-    <section className="border-t border-zinc-800 py-8">
-      <h2 className="mb-6 text-sm font-medium uppercase tracking-wide text-zinc-400">
-        How it works
-      </h2>
-      <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
-        {steps.map((step) => (
-          <div key={step.number} className="rounded-lg bg-zinc-900/50 p-5">
-            <div className="mb-3 flex h-7 w-7 items-center justify-center rounded-full bg-violet-500/20 text-sm font-semibold text-violet-400">
-              {step.number}
+    <aside className="flex min-w-0 flex-[1_1_300px] flex-col gap-7 pt-2.5">
+      <h2 className="font-mono text-xs font-medium uppercase tracking-[0.08em] text-subtle">How it works</h2>
+      <ol className="flex flex-col gap-7">
+        {steps.map((step, i) => (
+          <li key={step.title} className="flex gap-4">
+            <span className="font-mono text-sm font-medium text-accent">{String(i + 1).padStart(2, '0')}</span>
+            <div className="flex flex-col gap-1.5">
+              <h3 className="text-lg font-bold">{step.title}</h3>
+              <p className="text-[15px] leading-relaxed text-muted">{step.description}</p>
             </div>
-            <h3 className="mb-2 text-sm font-medium text-zinc-200">
-              {step.title}
-            </h3>
-            <p className="text-sm leading-relaxed text-zinc-500">
-              {step.description}
-            </p>
-          </div>
+          </li>
         ))}
-      </div>
-      <p className="mt-6 text-center text-xs text-zinc-500">
-        The best recommendations come from collectors who share several of your records and own things most people haven&apos;t discovered yet.
-      </p>
-    </section>
+      </ol>
+    </aside>
   );
 }

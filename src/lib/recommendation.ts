@@ -3,6 +3,7 @@ import { DiscogsClient } from './discogs';
 import { saveJob, saveJobProgress } from './redis';
 
 const TIME_LIMIT = 280_000; // 280 seconds, leaving 20s buffer for saving state before Vercel's 300s limit (Hobby plan max)
+const MAX_RESULTS = 650;
 
 function smartUserFilter(
   candidateUsers: Record<string, string[]>,
@@ -261,25 +262,15 @@ export async function processJob(
       // All seeds processed: checkpoint before moving on to analysis
       await saveJob(job);
 
-      // Filter candidates by minSharedSeeds
+      // Filter candidates by how many seeds they share
       console.log(`[Filter] ${Object.keys(job.candidateUsers).length} total unique users found`);
 
-      let qualifiedUsers: string[];
-
-      if (job.config.smart) {
-        const { filteredUsers, chosenMinSharedSeeds } = smartUserFilter(
-          job.candidateUsers,
-          job.seeds.length,
-        );
-        job.chosenMinSharedSeeds = chosenMinSharedSeeds;
-        qualifiedUsers = filteredUsers;
-        console.log(`[Smart] User filter: chose minSharedSeeds=${chosenMinSharedSeeds} (gives ${filteredUsers.length} users out of ${Object.keys(job.candidateUsers).length} candidates)`);
-      } else {
-        qualifiedUsers = Object.entries(job.candidateUsers)
-          .filter(([, seeds]) => seeds.length >= job.config.minSharedSeeds)
-          .map(([username]) => username);
-        console.log(`[Filter] ${qualifiedUsers.length} users with >= ${job.config.minSharedSeeds} shared seeds`);
-      }
+      const { filteredUsers: qualifiedUsers, chosenMinSharedSeeds } = smartUserFilter(
+        job.candidateUsers,
+        job.seeds.length,
+      );
+      job.chosenMinSharedSeeds = chosenMinSharedSeeds;
+      console.log(`[Smart] User filter: chose minSharedSeeds=${chosenMinSharedSeeds} (gives ${qualifiedUsers.length} users out of ${Object.keys(job.candidateUsers).length} candidates)`);
 
       job.pendingUsers = qualifiedUsers;
       job.processedUsers = [];
@@ -412,21 +403,8 @@ export async function processJob(
       // Sort by discovery score descending
       scored.sort((a, b) => b.discoveryScore - a.discoveryScore);
 
-      // Smart mode result tuning: aim for 50-650 results
-      let finalResults: ScoredResultEntry[];
-      if (job.config.smart) {
-        if (scored.length < 50) {
-          // Fewer than 50 candidates — take everything
-          finalResults = scored;
-        } else if (scored.length > 500) {
-          // More than 500 candidates — take top 650 by lift score
-          finalResults = scored.slice(0, 650);
-        } else {
-          finalResults = scored.slice(0, job.config.resultLimit);
-        }
-      } else {
-        finalResults = scored.slice(0, job.config.resultLimit);
-      }
+      // Keep the top results by lift score
+      const finalResults = scored.slice(0, MAX_RESULTS);
 
       // Look up bestCollectorOverlap for each result
       job.results = finalResults.map((r, index) => ({
