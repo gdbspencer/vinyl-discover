@@ -377,11 +377,12 @@ export async function processJob(
       }
       console.log(`[Analyze] ${Object.keys(job.rawRecommendations).length} unique releases found across ${job.processedUsers.length} users (weighted by seed overlap)`);
 
-      // Clear candidateUsers — no longer needed after Phase 2
-      job.candidateUsers = {};
+      // candidateUsers is kept: every scoring continuation re-runs the taste-twin
+      // pre-filter, which needs each collector's seed overlap, and scoring resumes by
+      // position in that filtered list, so its input must stay the same until the end.
       job.status = 'filtering';
 
-      // Checkpoint with rawRecommendations (but without candidateUsers) at phase transition
+      // Checkpoint at phase transition
       await saveJob(job);
     }
 
