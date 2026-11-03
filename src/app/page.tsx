@@ -17,6 +17,7 @@ interface SavedSession {
   round: number;
   heartedIds: number[];
   seenReleaseIds: number[];
+  seenMasterIds?: number[];
   totalCollectors?: number;
   tasteTwinThreshold?: number;
   savedAt: number;
@@ -59,6 +60,7 @@ export default function Home() {
   const [originalSeeds, setOriginalSeeds] = useState<number[]>([]);
   const [heartedIds, setHeartedIds] = useState<Set<number>>(new Set());
   const [seenReleaseIds, setSeenReleaseIds] = useState<Set<number>>(new Set());
+  const [seenMasterIds, setSeenMasterIds] = useState<Set<number>>(new Set());
   const [round, setRound] = useState(1);
   const [showRestoreBanner, setShowRestoreBanner] = useState(false);
   const [restoredDate, setRestoredDate] = useState<string>('');
@@ -85,6 +87,7 @@ export default function Home() {
       setRound(session.round);
       setHeartedIds(new Set(session.heartedIds));
       setSeenReleaseIds(new Set(session.seenReleaseIds));
+      setSeenMasterIds(new Set(session.seenMasterIds ?? []));
       setTotalCollectors(session.totalCollectors ?? 0);
       setChosenTasteTwinThreshold(session.tasteTwinThreshold);
       setRestoredDate(
@@ -109,6 +112,7 @@ export default function Home() {
       round,
       heartedIds: [...heartedIds],
       seenReleaseIds: [...seenReleaseIds],
+      seenMasterIds: [...seenMasterIds],
       totalCollectors,
       tasteTwinThreshold: chosenTasteTwinThreshold,
       savedAt: Date.now(),
@@ -118,7 +122,7 @@ export default function Home() {
     } catch {
       // localStorage full or unavailable — silently fail
     }
-  }, [results, heartedIds, originalSeeds, round, seenReleaseIds, totalCollectors, chosenTasteTwinThreshold]);
+  }, [results, heartedIds, originalSeeds, round, seenReleaseIds, seenMasterIds, totalCollectors, chosenTasteTwinThreshold]);
 
   const clearSession = useCallback(() => {
     localStorage.removeItem(STORAGE_KEY);
@@ -127,6 +131,7 @@ export default function Home() {
     setOriginalSeeds([]);
     setHeartedIds(new Set());
     setSeenReleaseIds(new Set());
+    setSeenMasterIds(new Set());
     setRound(1);
     setAppState('idle');
   }, []);
@@ -151,7 +156,7 @@ export default function Home() {
     });
   }, []);
 
-  const runJob = useCallback(async (seeds: number[], excludeReleaseIds?: number[]) => {
+  const runJob = useCallback(async (seeds: number[], excludeReleaseIds?: number[], excludeMasterIds?: number[]) => {
     // Abort any previous in-flight job
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -171,7 +176,7 @@ export default function Home() {
       const createRes = await fetch('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ seeds, excludeReleaseIds }),
+        body: JSON.stringify({ seeds, excludeReleaseIds, excludeMasterIds }),
         signal,
       });
 
@@ -203,11 +208,18 @@ export default function Home() {
 
           setResults(status.results);
 
-          // Track all result release IDs as seen
+          // Track all results as seen, by release and by album
           setSeenReleaseIds((prev) => {
             const next = new Set(prev);
             for (const r of status.results) {
               next.add(r.releaseId);
+            }
+            return next;
+          });
+          setSeenMasterIds((prev) => {
+            const next = new Set(prev);
+            for (const r of status.results) {
+              if (r.masterId) next.add(r.masterId);
             }
             return next;
           });
@@ -274,17 +286,17 @@ export default function Home() {
     setOriginalSeeds(seeds);
     setHeartedIds(new Set());
     setSeenReleaseIds(new Set());
+    setSeenMasterIds(new Set());
     setRound(1);
     runJob(seeds);
   }, [runJob]);
 
   const generateMore = useCallback(() => {
     const newSeeds = [...originalSeeds, ...heartedIds];
-    const excludeIds = [...seenReleaseIds];
 
     setRound((prev) => prev + 1);
-    runJob(newSeeds, excludeIds);
-  }, [originalSeeds, heartedIds, seenReleaseIds, runJob]);
+    runJob(newSeeds, [...seenReleaseIds], [...seenMasterIds]);
+  }, [originalSeeds, heartedIds, seenReleaseIds, seenMasterIds, runJob]);
 
   const isProcessing = appState === 'submitting' || appState === 'processing' || appState === 'completing';
   const showStart = appState === 'idle';

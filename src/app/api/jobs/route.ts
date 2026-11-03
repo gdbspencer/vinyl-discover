@@ -15,7 +15,7 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { seeds, excludeReleaseIds } = body;
+    const { seeds, excludeReleaseIds, excludeMasterIds } = body;
 
     // Validate seeds
     if (!Array.isArray(seeds) || seeds.length === 0 || seeds.length > 50) {
@@ -36,13 +36,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Validate excludeReleaseIds — optional array of positive integers, max 5000
-    let validExcludeIds: number[] = [];
-    if (Array.isArray(excludeReleaseIds)) {
-      validExcludeIds = excludeReleaseIds
-        .filter((id: unknown) => typeof id === 'number' && Number.isInteger(id) && id > 0)
-        .slice(0, 5000);
-    }
+    // Validate excludeReleaseIds and excludeMasterIds — optional arrays of positive integers, max 5000
+    const validIds = (ids: unknown): number[] =>
+      Array.isArray(ids)
+        ? ids.filter((id: unknown) => typeof id === 'number' && Number.isInteger(id) && id > 0).slice(0, 5000)
+        : [];
+    const validExcludeIds = validIds(excludeReleaseIds);
+    const validExcludeMasterIds = validIds(excludeMasterIds);
 
     const jobId = crypto.randomUUID();
 
@@ -56,12 +56,15 @@ export async function POST(req: NextRequest) {
         totalSteps: validSeeds.length,
         detail: '',
       },
+      seedInfo: {},
       candidateUsers: {},
       processedSeeds: [],
       processedUsers: [],
       pendingUsers: [],
+      collectorMatches: {},
       rawRecommendations: {},
       excludeReleaseIds: validExcludeIds,
+      excludeMasterIds: validExcludeMasterIds,
       scoringComplete: false,
       results: [],
       createdAt: Date.now(),

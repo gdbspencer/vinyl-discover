@@ -1,8 +1,10 @@
 export interface ScoredResultEntry {
   releaseId: number;
+  masterId?: number;
   supportCount: number;
   discoveryScore: number;
   globalOwners: number;
+  bestCollectorOverlap?: number;
   title?: string;
   artist?: string;
   year?: number;
@@ -19,21 +21,36 @@ export interface JobProgress {
   detail: string;
 }
 
+export interface SeedInfo {
+  album: string;  // Album key: 'm<masterId>', or 'r<releaseId>' for a release with no master
+  owners: number; // Discogs users who own the album across its pressings
+}
+
+export interface CollectorMatch {
+  overlap: number; // How many seed albums the collector has (collection or wantlist)
+  match: number;   // That overlap weighted by seed rarity and adjusted for collection size
+}
+
+export interface RawRecommendation {
+  weightedSupport: number;
+  bestCollectorOverlap: number;
+  tasteTwinSupport: number;
+  pressings: Record<string, number>; // Release ID → how many analysed collectors have that pressing
+}
+
 export interface JobState {
   id: string;
   status: 'pending' | 'harvesting' | 'analyzing' | 'filtering' | 'complete' | 'error';
   seeds: number[];
   progress: JobProgress;
   // Intermediate state for resumption
+  seedInfo: Record<string, SeedInfo>;       // seed release ID → its album and popularity
   candidateUsers: Record<string, string[]>; // username → [seedReleaseIds they share]
   processedSeeds: number[];                 // Seeds already harvested
   processedUsers: string[];                 // Users already analyzed
   pendingUsers: string[];                   // Users still to process
-  rawRecommendations: Record<string, {
-    weightedSupport: number;
-    bestCollectorOverlap: number;
-    tasteTwinSupport: number;
-  }>;
+  collectorMatches: Record<string, CollectorMatch>; // username → how well they match the seeds
+  rawRecommendations: Record<string, RawRecommendation>; // keyed by album
   // Scoring progress (cumulative across continuations)
   scoringTotal?: number;   // Total candidates to score
   scoredCount?: number;    // How many scored so far (cumulative)
@@ -42,6 +59,7 @@ export interface JobState {
   chosenMinSharedSeeds?: number;
   chosenTasteTwinThreshold?: number;
   excludeReleaseIds: number[];  // Release IDs to exclude from results (previous rounds)
+  excludeMasterIds: number[];   // Albums to exclude from results (previous rounds)
   scoringComplete: boolean;
   // Final output
   results: Recommendation[];
@@ -52,6 +70,7 @@ export interface JobState {
 
 export interface Recommendation {
   releaseId: number;
+  masterId?: number;
   supportCount: number;
   rank: number;
   discoveryScore?: number;

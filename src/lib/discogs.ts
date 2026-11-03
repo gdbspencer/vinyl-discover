@@ -151,6 +151,30 @@ function logEarlyStop(list: 'collection' | 'wantlist', username: string, result:
   }
 }
 
+/** A record in a user's collection or wantlist, with its album (master) if it has one. */
+export interface ListItem {
+  id: number;
+  masterId: number | null;
+}
+
+/** A user's collection or wantlist, as far as the page cap allowed. */
+export interface UserList {
+  items: ListItem[];
+  /** How many records the list really holds, including any beyond the page cap */
+  total: number;
+  /** Whether the page cap cut the list short */
+  capped: boolean;
+}
+
+function toListItems(entries: unknown): ListItem[] {
+  const list = (entries as { id: number; basic_information?: { id: number; master_id?: number } }[]) || [];
+  return list.map((e) => ({ id: e.basic_information?.id || e.id, masterId: e.basic_information?.master_id || null }));
+}
+
+function toUserList(result: PagedResult<ListItem>): UserList {
+  return { items: result.items, total: result.totalItems ?? result.items.length, capped: result.stopReason === 'cap' };
+}
+
 export class DiscogsClient {
   /** Absolute time (ms) after which rate-limit and retry waits are cut short. */
   private deadline = Infinity;
@@ -160,16 +184,16 @@ export class DiscogsClient {
   }
 
   /**
-   * Get users from the release page (contributors + submitter) and the master_id.
-   * Combines both pieces of data from a single API call.
+   * Get users from the release page (contributors + submitter), the master_id and how
+   * many users have the release. Combines all three from a single API call.
    */
   async getReleaseCommunityUsersAndMaster(
     releaseId: number,
     shouldYield?: () => boolean,
-  ): Promise<{ users: string[]; masterId: number | null }> {
-    if (shouldYield?.()) return { users: [], masterId: null };
+  ): Promise<{ users: string[]; masterId: number | null; have: number }> {
+    if (shouldYield?.()) return { users: [], masterId: null, have: 0 };
     const res = await discogsGet(`/releases/${releaseId}`, this.deadline);
-    if (!res.ok) return { users: [], masterId: null };
+    if (!res.ok) return { users: [], masterId: null, have: 0 };
 
     const data = await res.json() as Record<string, unknown>;
 
@@ -185,8 +209,9 @@ export class DiscogsClient {
 
     // Extract master_id
     const masterId = (data.master_id as number) || null;
+    const have = (community?.have as number) || 0;
 
-    return { users: [...new Set(usernames)], masterId };
+    return { users: [...new Set(usernames)], masterId, have };
   }
 
   /**
@@ -201,15 +226,17 @@ export class DiscogsClient {
   }
 
   /**
-   * Get version release IDs for a master release.
+   * Get version release IDs for a master release, and how many users own the album
+   * (summed across the versions fetched, as getMasterTotalOwnership does).
    * Returns up to maxVersions release IDs (sampled from available versions).
    */
   async getMasterVersions(
     masterId: number,
     maxVersions: number = 15,
     shouldYield?: () => boolean,
-  ): Promise<number[]> {
+  ): Promise<{ releaseIds: number[]; owners: number }> {
     const releaseIds: number[] = [];
+    let owners = 0;
     let page = 1;
     const maxPages = 2; // Only fetch 1-2 pages
 
@@ -220,8 +247,9 @@ export class DiscogsClient {
       if (!res.ok) break;
 
       const data = await res.json() as PaginatedResponse & Record<string, unknown>;
-      const versions = (data.versions as { id: number }[]) || [];
+      const versions = (data.versions as { id: number; stats?: { community?: { in_collection?: number } } }[]) || [];
       releaseIds.push(...versions.map((v) => v.id));
+      owners += versions.reduce((sum, v) => sum + (v.stats?.community?.in_collection || 0), 0);
 
       if (releaseIds.length >= maxVersions) break;
       if (page >= data.pagination.pages) break;
@@ -235,33 +263,35 @@ export class DiscogsClient {
       for (let i = 0; i < maxVersions; i++) {
         sampled.push(releaseIds[Math.floor(i * step)]);
       }
-      return sampled;
+      return { releaseIds: sampled, owners };
     }
 
-    return releaseIds;
+    return { releaseIds, owners };
   }
 
   /**
    * Harvest all discoverable users for a release via master release expansion.
-   * Fetches contributors from the submitted release and sibling pressings.
+   * Fetches contributors from the submitted release and sibling pressings, and returns
+   * the release's album (master) and how many users own it across pressings.
    */
   async harvestUsersForRelease(
     releaseId: number,
     shouldYield?: () => boolean,
-  ): Promise<string[]> {
+  ): Promise<{ users: string[]; masterId: number | null; owners: number }> {
     const allUsers: string[] = [];
 
     // 1. Get contributors from the submitted release itself (+ master_id)
-    const { users: directUsers, masterId } = await this.getReleaseCommunityUsersAndMaster(releaseId, shouldYield);
+    const { users: directUsers, masterId, have } = await this.getReleaseCommunityUsersAndMaster(releaseId, shouldYield);
     allUsers.push(...directUsers);
-    if (shouldYield?.()) return [...new Set(allUsers)];
+    const result = (owners: number) => ({ users: [...new Set(allUsers)], masterId, owners });
+    if (shouldYield?.()) return result(have);
 
     // 2. If no master release, return what we have
-    if (!masterId) return [...new Set(allUsers)];
+    if (!masterId) return result(have);
 
-    // 3. Get sibling version release IDs
-    const versionIds = await this.getMasterVersions(masterId, 15, shouldYield);
-    if (shouldYield?.()) return [...new Set(allUsers)];
+    // 3. Get sibling version release IDs, and the album's owners across pressings
+    const { releaseIds: versionIds, owners } = await this.getMasterVersions(masterId, 15, shouldYield);
+    if (shouldYield?.()) return result(owners || have);
 
     // 4. Fetch contributors from each sibling version
     for (const versionId of versionIds) {
@@ -272,7 +302,7 @@ export class DiscogsClient {
       allUsers.push(...users);
     }
 
-    return [...new Set(allUsers)];
+    return result(owners || have);
   }
 
   /**
@@ -282,19 +312,16 @@ export class DiscogsClient {
     username: string,
     shouldYield?: () => boolean,
     maxPages: number = 50,
-  ): Promise<number[]> {
+  ): Promise<UserList> {
     const result = await fetchAllPages(
       `/users/${encodeURIComponent(username)}/collection/folders/0/releases`,
-      (data) => {
-        const releases = (data.releases as { id: number; basic_information: { id: number } }[]) || [];
-        return releases.map((r) => r.basic_information?.id || r.id);
-      },
+      (data) => toListItems(data.releases),
       shouldYield,
       maxPages,
       this.deadline,
     );
     logEarlyStop('collection', username, result, maxPages);
-    return result.items;
+    return toUserList(result);
   }
 
   /**
@@ -304,19 +331,30 @@ export class DiscogsClient {
     username: string,
     shouldYield?: () => boolean,
     maxPages: number = 50,
-  ): Promise<number[]> {
+  ): Promise<UserList> {
     const result = await fetchAllPages(
       `/users/${encodeURIComponent(username)}/wants`,
-      (data) => {
-        const wants = (data.wants as { id: number; basic_information: { id: number } }[]) || [];
-        return wants.map((w) => w.basic_information?.id || w.id);
-      },
+      (data) => toListItems(data.wants),
       shouldYield,
       maxPages,
       this.deadline,
     );
     logEarlyStop('wantlist', username, result, maxPages);
-    return result.items;
+    return toUserList(result);
+  }
+
+  /**
+   * Whether a release (this exact pressing) is in a user's collection. One request, so
+   * it can find seeds that sit beyond the page cap of a very large collection.
+   */
+  async ownsRelease(username: string, releaseId: number): Promise<boolean> {
+    const res = await discogsGet(
+      `/users/${encodeURIComponent(username)}/collection/releases/${releaseId}`,
+      this.deadline,
+    );
+    if (!res.ok) return false;
+    const data = await res.json() as { releases?: unknown[] };
+    return (data.releases?.length ?? 0) > 0;
   }
 
   /**

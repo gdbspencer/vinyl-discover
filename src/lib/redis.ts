@@ -26,7 +26,7 @@ const stateKey = (id: string) => `job:${id}`;
 const dataKey = (id: string) => `job:${id}:data`;
 const progressKey = (id: string) => `job:${id}:progress`;
 
-type JobData = Pick<JobState, 'rawRecommendations' | 'candidateUsers' | 'partialScoredResults'>;
+type JobData = Pick<JobState, 'rawRecommendations' | 'candidateUsers' | 'collectorMatches' | 'partialScoredResults'>;
 
 /** A job without its working data: what the status endpoint can read cheaply. */
 export type JobSummary = Omit<JobState, keyof JobData>;
@@ -68,7 +68,7 @@ function sizeKb(json: string): string {
  */
 export async function saveJob(job: JobState): Promise<void> {
   job.updatedAt = Date.now();
-  const { rawRecommendations, candidateUsers, partialScoredResults, ...summary } = job;
+  const { rawRecommendations, candidateUsers, collectorMatches, partialScoredResults, ...summary } = job;
   const summaryJson = JSON.stringify(summary);
   const finished = job.status === 'complete' || job.status === 'error';
 
@@ -77,7 +77,7 @@ export async function saveJob(job: JobState): Promise<void> {
   if (finished) {
     tx.del(dataKey(job.id));
   } else {
-    const dataJson = JSON.stringify({ rawRecommendations, candidateUsers, partialScoredResults });
+    const dataJson = JSON.stringify({ rawRecommendations, candidateUsers, collectorMatches, partialScoredResults });
     // Upstash rejects requests over 10 MB, so keep an eye on how big checkpoints get
     console.log(`[Redis] Checkpoint ${job.id} (${job.status}): state ${sizeKb(summaryJson)} KB, data ${sizeKb(dataJson)} KB`);
     tx.set(dataKey(job.id), dataJson, { ex: JOB_TTL });
@@ -105,6 +105,7 @@ export async function getJob(id: string): Promise<JobState | null> {
     ...summary,
     rawRecommendations: data?.rawRecommendations ?? {},
     candidateUsers: data?.candidateUsers ?? {},
+    collectorMatches: data?.collectorMatches ?? {},
     partialScoredResults: data?.partialScoredResults,
   };
 }
